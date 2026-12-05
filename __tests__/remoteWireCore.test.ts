@@ -201,6 +201,56 @@ describe("relay: custom-provider segments stay JsonValue-safe", () => {
     expect(values.transcript).toBe("一二");
     expect(con.wireDrops()).toEqual([]);
   });
+
+  /**
+   * Since `@wc-bindable/remote` 0.13 a string holding an unpaired surrogate is
+   * not a JsonValue either: one in a segment made the shell drop every later
+   * `segments` / `speakers` / `transcript` update until reset(), one in
+   * `interim` or `error` dropped that update. The Core replaces each with
+   * U+FFFD, as `String.prototype.toWellFormed` does.
+   */
+  it("an unpaired surrogate in a segment, the interim or an error does not block later updates", async () => {
+    const con = captureConsole();
+    let handlers: RealtimeSessionHandlers | undefined;
+    const session: IRealtimeSession = { feedAudio: () => {}, stop: async () => {}, abort: () => {} };
+    const relay = createAmiVoiceRelayServer({
+      createProvider: () => ({
+        openRealtimeSession: async (_o, h) => { handlers = h; return session; },
+        recognizeFile: async () => [],
+      }),
+    });
+    const pair = memoryTransportPair();
+    relay.handleControlConnection(pair.server);
+    const { proxy, values } = connectClient(pair);
+    await proxy.invoke("start");
+
+    handlers!.onInterim({ text: "途\uD800", tokens: [] });
+    await vi.waitFor(() => expect(values.interim).toBe("途\uFFFD"));
+    handlers!.onFinal({
+      text: "一\uD800", confidence: 0.5, starttime: 0, endtime: 1, utteranceid: "u\uDC00",
+      tokens: [{ written: "\uDC00一", spoken: "いち\uD83D", confidence: 0.5, starttime: 0, endtime: 1, label: "spk\uD800", language: "ja\uDC00" }],
+    });
+    handlers!.onFinal({ text: "二😀", confidence: 0.8, starttime: 1, endtime: 2, tokens: [] });
+
+    await vi.waitFor(() => expect((values.segments as unknown[]).length).toBe(2));
+    expect(values.segments).toStrictEqual([
+      {
+        text: "一\uFFFD", confidence: 0.5, starttime: 0, endtime: 1, utteranceid: "u\uFFFD",
+        tokens: [{ written: "\uFFFD一", spoken: "いち\uFFFD", confidence: 0.5, starttime: 0, endtime: 1, label: "spk\uFFFD", language: "ja\uFFFD" }],
+      },
+      // A pair is left alone.
+      { text: "二😀", confidence: 0.8, starttime: 1, endtime: 2, tokens: [] },
+    ]);
+    expect(values.speakers).toStrictEqual([
+      { label: "spk\uFFFD", text: "一\uFFFD", starttime: 0, endtime: 1, confidence: 0.5 },
+      { label: "", text: "二😀", starttime: 1, endtime: 2, confidence: 0.8 },
+    ]);
+    expect(values.transcript).toBe("一\uFFFD二😀");
+
+    handlers!.onError(Object.assign(new AmiVoiceError("<", "socket said \uD800"), { name: "Error\uDC00" }));
+    await vi.waitFor(() => expect(values.error).toMatchObject({ name: "Error\uFFFD", message: "socket said \uFFFD", code: "upstream" }));
+    expect(con.wireDrops()).toEqual([]);
+  });
 });
 
 /**
@@ -321,6 +371,18 @@ describe("direct: a custom prepareDirectSession result is normalized before it c
     expect(err.message).toBe(
       "prepareDirectSession() must resolve { endpoint, sCommand } as non-empty strings; sCommand is object",
     );
+  });
+
+  it("a field holding an unpaired surrogate (not a JsonValue since remote 0.13) rejects the same way, without its value", async () => {
+    const { proxy, pair } = directSetup(customDirect(async () => ({ endpoint: ENDPOINT, sCommand: `${S}\uD800` })));
+
+    const err = await rejectionOf(proxy.invoke("start"));
+    expect(err.code).toBe("invalid-param");
+    expect(err.message).toBe(
+      "prepareDirectSession() must resolve { endpoint, sCommand } as non-empty strings; sCommand holds an unpaired surrogate",
+    );
+    expect(pair.wire.join("\n")).not.toContain("ONE-TIME");
+    expect(pair.wire.join("\n")).not.toContain("WC_BINDABLE_INVALID_RETURN_VALUE");
   });
 
   it("the browser's in-page Core publishes that cause as its JSON-safe error", async () => {

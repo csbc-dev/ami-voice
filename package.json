@@ -66,5 +66,9 @@
     "ws": "^8.21.0"
   },
   "author": "mogera551",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/csbc-dev/ami-voice.git"
+  },
   "license": "MIT"
 }

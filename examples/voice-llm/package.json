@@ -10,8 +10,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@csbc-dev/ami-voice": "^0.1.0",
-    "@csbc-dev/ai-agent": "^0.2.0",
+    "@csbc-dev/ami-voice": "^0.3.0",
+    "@csbc-dev/ai-agent": "^0.4.0",
     "@wc-bindable/core": "^0.14.0",
     "@wc-bindable/remote": "^0.14.0",
     "ws": "^8.18.0"

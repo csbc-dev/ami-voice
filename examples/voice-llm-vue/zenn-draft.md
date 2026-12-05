@@ -195,12 +195,16 @@ import { WebSocketServerTransport, RemoteShellProxy } from "@wc-bindable/remote"
 
 > 追記（2026-10）：その後 `@wc-bindable` 0.10 で `@wc-bindable/remote` のワイヤ検証が厳格になり（`undefined` を含む値や `Error` インスタンスを黙って変換せず、拒否するか捨てる）、両パッケージとも 0.10 系への対応を済ませました。ただし対応版が npm に出るまでは、公開済みの `ai-agent@0.2.0` / `ami-voice@0.1.x` は `^0.8` のままです。そのため今リポジトリの example（`@wc-bindable/* ^0.10.0`）をインストールすると、`npm ls @wc-bindable/remote` に 0.8 と 0.10 が並びます。対応版の公開後は、上の `package.json` を両パッケージの新しい版と `@wc-bindable/* ^0.10.0` に読み替えてください。
 
+> 追記（2026-12）：対応版が npm に出ました。`ami-voice@0.3.0` と `ai-agent@0.4.0` はどちらも `@wc-bindable/* ^0.14.0` を宣言しています。リポジトリの example もこの組み合わせに揃えたので（`"@csbc-dev/ami-voice": "^0.3.0"`、`"@csbc-dev/ai-agent": "^0.4.0"`、`@wc-bindable/* ^0.14.0`）、`npm ls @wc-bindable/remote` に出るのは 0.14.0 の 1 つだけです。
+
 もう一点。`@csbc-dev/ai-agent` のメインバレルは `<ai-agent>`（`extends HTMLElement`）を即時定義するため、Nodeでそのまま `import` すると `HTMLElement is not defined` で落ちます（`/server` バレルはまだ無いので 0.2.0 でも同じ）。使うのはDOMフリーな `AiCore` だけなので、最小shimを置いてから動的importします。
 
 ```js
 globalThis.HTMLElement ??= class {};
 const { AiCore } = await import("@csbc-dev/ai-agent");
 ```
+
+> 追記（2026-12）：`ai-agent@0.3.0` から、`HTMLElement` を含まない `@csbc-dev/ai-agent/server` バレルが入りました。今の example は shim を置かず、`import { AiCore } from "@csbc-dev/ai-agent/server";` と書いています。
 
 これさえ越えれば、あとは素直につながります。実際、サーバを起動して `<ai-agent>` チャンネルを叩くと、オフラインのフェイクLLMから要約がストリーミングで返り、`<ami-voice>` の制御チャンネルも初期状態を同期してくる —— というE2Eのスモークテストが通ることを確認済みです。
 

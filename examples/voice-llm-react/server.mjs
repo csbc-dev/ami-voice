@@ -24,27 +24,18 @@
 //   peer BEFORE these handlers; this demo accepts everyone so it runs offline.
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
-// Remote versions — MIXED. This example pins @wc-bindable/* ^0.14.0, so the
-// RemoteShellProxy / WebSocketServerTransport imported here are 0.14. But the
-// @csbc-dev/ami-voice@0.1.x and @csbc-dev/ai-agent@0.2.0 it pins declare
-// @wc-bindable/remote ^0.8.0, so npm installs a nested 0.8 copy under each:
-//   • <ami-voice>: createAmiVoiceRelayServer runs ami-voice's own 0.8 shell
-//     (fed by the 0.14 WebSocketServerTransport below — the transport interface
-//     is unchanged), talking to the element's own 0.8 client proxy.
-//   • <ai-agent>: AiCore (0.2.0) is wrapped in the 0.14 RemoteShellProxy below,
-//     with its strict JsonValue gate, while the <ai-agent> element still uses
-//     its own 0.8 client proxy. Upstream supports peers from 0.10 on both
-//     ends; an older client is outside that guarantee (its MIGRATION.md: it
-//     works, except that a `set(name, undefined)` is dropped).
+// Remote versions — ONE. @csbc-dev/ami-voice ^0.3.0 and @csbc-dev/ai-agent
+// ^0.4.0 both declare @wc-bindable/* ^0.14.0, the range this example pins, so
+// npm installs a single copy (check: `npm ls @wc-bindable/remote`). The
+// RemoteShellProxy / WebSocketServerTransport imported here, ami-voice's relay
+// shell and both elements' client proxies are all that one 0.14.
 import { WebSocketServerTransport, RemoteShellProxy } from "@wc-bindable/remote";
 import { createAmiVoiceRelayServer, AmiVoiceProvider } from "@csbc-dev/ami-voice/server";
+// Server code imports AiCore from the /server entry (@csbc-dev/ai-agent >= 0.3):
+// the main barrel also defines <ai-agent>, which extends HTMLElement and cannot
+// load in Node.
+import { AiCore } from "@csbc-dev/ai-agent/server";
 import { wsSocketFactory, startFakeRealtime, handleFakeLlm } from "./fakes.mjs";
-
-// @csbc-dev/ai-agent's main barrel eagerly defines <ai-agent> (extends
-// HTMLElement), so a bare-Node import needs a minimal shim. We only use the
-// DOM-free AiCore; dynamic import runs AFTER the shim is in place.
-globalThis.HTMLElement ??= class {};
-const { AiCore } = await import("@csbc-dev/ai-agent");
 
 const PORT = Number(process.env.PORT ?? 3200);
 

@@ -148,6 +148,16 @@ describe("toSerializedError", () => {
     const hostile = { get message(): string { throw new Error("trap"); } };
     expect(toSerializedError(hostile)).toStrictEqual({ name: "Error", message: "unserializable error value" });
   });
+
+  it("replaces an unpaired surrogate in every string with U+FFFD (remote >= 0.13 refuses it as a JsonValue)", () => {
+    const e = { name: "X\uD800", message: "m\uDC00", code: "c\uD83D", resultCode: "\uDE00", retryable: true };
+    const out = toSerializedError(e);
+    expect(out).toStrictEqual({ name: "X\uFFFD", message: "m\uFFFD", code: "c\uFFFD", resultCode: "\uFFFD", retryable: true });
+    expect(isJsonValue(out)).toBe(true);
+    expect(toSerializedError("bare \uD800")).toStrictEqual({ name: "Error", message: "bare \uFFFD" });
+    expect(isJsonValue(toSerializedError(new Error("pair 😀 kept")))).toBe(true);
+    expect(toSerializedError(new Error("pair 😀 kept"))!.message).toBe("pair 😀 kept");
+  });
 });
 
 /**

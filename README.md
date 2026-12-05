@@ -14,6 +14,8 @@ Real-time recognition couples two things that pull apart: the **microphone**, wh
 npm install @csbc-dev/ami-voice
 ```
 
+The server needs Node.js 22 or later: the `@wc-bindable/core` / `@wc-bindable/remote` `^0.14.0` it depends on declare `engines.node >=22`. If your server imports `WebSocketServerTransport` itself (as the examples do), depend on the same `@wc-bindable/remote` line, so npm installs one copy.
+
 ## Quick start (remote relay — the default)
 
 **1. Server** — hold the APPKEY, host the two relay channels. A runnable demo lives in [examples/relayServer.mjs](examples/relayServer.mjs) (uses a fake AmiVoice when `AMIVOICE_APPKEY` is unset):
@@ -78,11 +80,11 @@ Because the `@wc-bindable/remote` control wire is JSON-only, audio cannot ride i
 
 ### Control-channel values are strict JSON (`@wc-bindable/remote` ≥ 0.10)
 
-This package targets `@wc-bindable/core` / `@wc-bindable/remote` `^0.10.0`. Since 0.10 the control channel validates every value as a `JsonValue` in **both** directions: `undefined`, `NaN` / `±Infinity`, `Date`, `Map`, class instances (`Error` included) and objects with an `undefined` member are **rejected, not coerced**. What that means here:
+This package targets `@wc-bindable/core` / `@wc-bindable/remote` `^0.14.0`. Since 0.10 the control channel validates every value as a `JsonValue` in **both** directions: `undefined`, `NaN` / `±Infinity`, `Date`, `Map`, class instances (`Error` included), objects with an `undefined` member and (since 0.13) strings with an unpaired surrogate such as `"\uD800"` are **rejected, not coerced**. What that means here:
 
-- **Inputs.** Assigning `undefined` or `null` to an input — `el.engine = undefined` is what React 19 does when you remove a prop — **resets it to its default** (`engine` → `-a-general`, `codec` → `LSB16K`, strings → `""`, booleans → `false`, `resultUpdatedInterval` → `0`); the element forwards it as `null`, and treats `NaN` the same way. An empty string resets `engine` and `codec` too (`engine=""`, `el.codec = ""`) — neither has a valid empty value. Any other non-JSON value (a `Date`, a reactive proxy, …) fails the write with an `ami-voice:error` whose `code` is `WC_BINDABLE_INVALID_JSON_VALUE` — convert it first (Vue `toRaw()`, MobX `toJS()`, `structuredClone`).
+- **Inputs.** Assigning `undefined` or `null` to an input — `el.engine = undefined` is what React 19 does when you remove a prop — **resets it to its default** (`engine` → `-a-general`, `codec` → `LSB16K`, strings → `""`, booleans → `false`, `resultUpdatedInterval` → `0`); the element forwards it as `null`, and treats `NaN` the same way. An empty string resets `engine` and `codec` too (`engine=""`, `el.codec = ""`) — neither has a valid empty value. Any other non-JSON value (a `Date`, a reactive proxy, a string with an unpaired surrogate, …) fails the write with an `ami-voice:error` whose `code` is `WC_BINDABLE_INVALID_JSON_VALUE` — convert it first (Vue `toRaw()`, MobX `toJS()`, `structuredClone`, `String.prototype.toWellFormed()`).
 - **`error`.** The Core publishes errors as a plain object `{ name, message, code?, resultCode?, retryable? }` — the same shape locally and in relay/direct mode — so a relay client now sees start failures and upstream drops (e.g. `code: "auth"`, `"upstream"`), and `getErrorCode(el.error)` works everywhere. The exception behind it stays on the server as [`core.originalError`](#the-original-exception-coreoriginalerror). Errors the element raises itself (codec rejection, microphone denied, a failed control call) are `Error` instances: read `name` / `message` / `code`, don't rely on `instanceof`.
-- **Custom providers.** Finalized segments from a custom `IAmiVoiceProvider` are re-normalized by the Core to the public `RecognitionSegment` shape (unknown keys dropped, `NaN` → `0`, `undefined` members omitted). A custom `prepareDirectSession` must resolve `{ endpoint, sCommand }` as non-empty strings. The Core forwards exactly those two fields to the browser (any other key is dropped — a `Date` or an `undefined` member no longer fails the reply as `WC_BINDABLE_INVALID_RETURN_VALUE`); if either is missing, not a string, or empty, `start` fails with an `invalid-param` error naming the field and its type.
+- **Custom providers.** Finalized segments from a custom `IAmiVoiceProvider` are re-normalized by the Core to the public `RecognitionSegment` shape (unknown keys dropped, `NaN` → `0`, `undefined` members omitted, an unpaired surrogate in a string → U+FFFD, also in the interim text and the published `error`). A custom `prepareDirectSession` must resolve `{ endpoint, sCommand }` as non-empty strings. The Core forwards exactly those two fields to the browser (any other key is dropped — a `Date` or an `undefined` member no longer fails the reply as `WC_BINDABLE_INVALID_RETURN_VALUE`); if either is missing, not a string, empty, or holds an unpaired surrogate, `start` fails with an `invalid-param` error naming the field and the problem.
 - **Upgrade server and browser together.** The producer side decides what crosses the wire; run the same `@csbc-dev/ami-voice` release on the server and in the bundle.
 
 ## Browser-direct mode (opt-in)
@@ -132,7 +134,7 @@ The runnable [examples/relayServer.mjs](examples/relayServer.mjs) marks each as 
 
 A logger that throws loses that record, nothing else: the helper catches the throw wherever it logs from (socket callbacks, the Core's event dispatch, `handleControlConnection` / `handleAudioConnection` / `dispose()`), and the session, the reply to the browser and the teardown go on.
 
-Server internals stay on the server: the browser gets a failed call's `name` / `message` / `code` without the `stack` or the `cause` chain, and the `error` record carries both (redacted) instead.
+Server internals stay on the server: the browser gets a failed call's `name` / `message` / `code` without the `stack` or the `cause` chain, and the `error` record carries both (redacted) instead. (If you put the Core behind your own `RemoteShellProxy` instead of this helper, keep its `includeStack` / `includeCause` options off, as they are by default.)
 
 ```js
 createAmiVoiceRelayServer({

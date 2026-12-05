@@ -15,7 +15,7 @@ import { runRealtimeSession } from "../src/protocol/realtimeSession";
 
 /**
  * Element-level (`<ami-voice>`) regression suite against the REAL
- * `@wc-bindable/remote` 0.10 `RemoteCoreProxy` the Shell builds. Only the
+ * `@wc-bindable/remote` `RemoteCoreProxy` the Shell builds. Only the
  * WebSocket hop is swapped: `WebSocketClientTransport` returns the in-memory
  * client end, whose server end feeds a real `createAmiVoiceRelayServer` shell.
  */
@@ -214,7 +214,7 @@ describe("<ami-voice> relay: `el.error` shows the real cause (A1)", () => {
 
 /**
  * A3: `undefined` (React 19 assigns it when a prop is removed) and non-finite
- * numbers are not JsonValues — remote 0.10 `setWithAck` rejects them with
+ * numbers are not JsonValues — remote ≥ 0.10 `setWithAck` rejects them with
  * WC_BINDABLE_INVALID_JSON_VALUE. The Shell forwards `null`, which the Core
  * treats as reset-to-default (SPEC §7.2).
  */

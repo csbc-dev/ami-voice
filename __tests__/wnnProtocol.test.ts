@@ -75,4 +75,19 @@ describe("parseEvent", () => {
     expect(ev.type).toBe("U");
     if (ev.type === "U") expect(ev.result.text).toBe("");
   });
+
+  it("replaces a lone surrogate escaped in the JSON with U+FFFD (remote >= 0.13 refuses it)", () => {
+    const ev = parseEvent(
+      'A {"text":"x\\ud800","utteranceid":"u\\udc00","results":[{"confidence":1,"starttime":0,"endtime":1,'
+      + '"tokens":[{"written":"\\ud83d\\ude00","spoken":"\\ud83d","label":"\\udc00","language":"ja"}]}]}',
+    );
+    expect(ev.type).toBe("A");
+    if (ev.type === "A") {
+      expect(ev.result.text).toBe("x\uFFFD");
+      expect(ev.result.utteranceid).toBe("u\uFFFD");
+      expect(ev.result.tokens[0]).toMatchObject({ written: "😀", spoken: "\uFFFD", label: "\uFFFD", language: "ja" });
+    }
+    const interim = parseEvent('U {"text":"\\udfff"}');
+    if (interim.type === "U") expect(interim.result.text).toBe("\uFFFD");
+  });
 });

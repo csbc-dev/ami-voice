@@ -19,7 +19,7 @@ import { reachableStrings } from "./support/reachableStrings";
  * `originalError`, the server log and the wire.
  *
  * Run end to end through the REAL `RemoteShellProxy` / `RemoteCoreProxy`
- * (`@wc-bindable/remote` 0.10) over the JSON-serializing in-memory transport,
+ * (`@wc-bindable/remote`) over the JSON-serializing in-memory transport,
  * with the real `AmiVoiceProvider` and a mocked `fetch`: the APPKEY, in any of
  * its forms, must appear in none of `originalError`, the logger's records, the
  * wire frames or the proxies' console output.

@@ -25,7 +25,7 @@ import { reachableStrings } from "./support/reachableStrings";
  * published a misleading "did not ack" timeout.
  *
  * Run through the REAL `RemoteShellProxy` / `RemoteCoreProxy`
- * (`@wc-bindable/remote` 0.10) over the JSON-serializing in-memory transport.
+ * (`@wc-bindable/remote`) over the JSON-serializing in-memory transport.
  * The APPKEY must appear in none of `originalError`, `error`, the logger's
  * records, the wire, the console, or an uncaught exception / unhandled
  * rejection; and the session must end exactly like an `s` the upstream rejects.

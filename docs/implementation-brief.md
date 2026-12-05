@@ -200,7 +200,7 @@
 - 再接続（Q3）・必要なコーデック（Q9）・diarization 方針（Q6）が決定済み（gated は「非対応を明記」でも可）。
 - デプロイ時セキュリティプロファイルと注入ロギングがドキュメント＋例で提示済み。
 - カバレッジゲート通過。`CLAUDE.md`/`SPEC.md`/README のバージョン・状態記述が実態と整合（特に `CLAUDE.md`「Implementation status」が実態どおり）。
-- マニフェストが publishable（`@wc-bindable/*` が `^0.10.0` semver、`file:` 依存なし）。`npm run build` クリーン。**`npm publish` はユーザが手動実行**（[release skill](../.claude/skills/release/SKILL.md)）。
+- マニフェストが publishable（`@wc-bindable/*` が `^0.14.0` semver、`file:` 依存なし）。`npm run build` クリーン。**`npm publish` はユーザが手動実行**（[release skill](../.claude/skills/release/SKILL.md)）。
 
 ---
 

@@ -1,5 +1,6 @@
 import type { WcsAmiVoiceAnyError, SerializedError } from "./types.js";
 import { redactSecrets, redactErrorInPlace } from "./redact.js";
+import { toWellFormed } from "./wellFormed.js";
 
 /**
  * Copy the JSON-safe error metadata an `AmiVoiceError` (or a remote-revived
@@ -14,6 +15,15 @@ function copyErrorMeta(src: object, out: SerializedError): SerializedError {
   if (typeof e.code === "string") out.code = redactSecrets(e.code);
   if (typeof e.resultCode === "string") out.resultCode = redactSecrets(e.resultCode);
   if (typeof e.retryable === "boolean") out.retryable = e.retryable;
+  return out;
+}
+
+/** `out` with each of its strings made well-formed (`toWellFormed`), in place. */
+function wellFormed(out: SerializedError): SerializedError {
+  out.name = toWellFormed(out.name);
+  out.message = toWellFormed(out.message);
+  if (out.code !== undefined) out.code = toWellFormed(out.code);
+  if (out.resultCode !== undefined) out.resultCode = toWellFormed(out.resultCode);
   return out;
 }
 
@@ -105,18 +115,20 @@ export function normaliseError(err: unknown): WcsAmiVoiceAnyError {
  * the trust boundary to the browser in relay mode, so any echoed
  * `authorization=<APPKEY>` is scrubbed (SPEC §14). The stack is dropped
  * entirely — server stack traces do not belong on an untrusted wire (SPEC §17).
+ * Its strings are made well-formed last (`toWellFormed`): remote ≥ 0.13 does
+ * not count a string with an unpaired surrogate as a JsonValue either.
  */
 export function toSerializedError(err: unknown): SerializedError | null {
   if (err == null) return null;
   try {
     if (err instanceof Error || (typeof err === "object" && "message" in err)) {
       const e = err as Record<string, unknown>;
-      return copyErrorMeta(e, {
+      return wellFormed(copyErrorMeta(e, {
         name: nameOf(e),
         message: redactSecrets(String(e.message ?? "")),
-      });
+      }));
     }
-    return { name: "Error", message: redactSecrets(String(err)) };
+    return { name: "Error", message: toWellFormed(redactSecrets(String(err))) };
   } catch {
     // A hostile value (throwing getter / `toString`) must not turn the Core's
     // "publish to `error`, never reject" path (SPEC §17) into a throw.

@@ -15,7 +15,7 @@ import { memoryTransportPair, captureConsole, scriptedUpstream, type MemoryTrans
 import { leaksOf } from "./support/reachableStrings";
 
 /**
- * Regression suite for `@wc-bindable/remote` 0.10's strict JsonValue gate, run
+ * Regression suite for `@wc-bindable/remote`'s strict JsonValue gate (≥ 0.10), run
  * through the REAL `RemoteShellProxy` (producer) and `RemoteCoreProxy`
  * (consumer) over a JSON-serializing in-memory transport.
  *
@@ -201,6 +201,56 @@ describe("relay: custom-provider segments stay JsonValue-safe", () => {
     expect(values.transcript).toBe("一二");
     expect(con.wireDrops()).toEqual([]);
   });
+
+  /**
+   * Since `@wc-bindable/remote` 0.13 a string holding an unpaired surrogate is
+   * not a JsonValue either: one in a segment made the shell drop every later
+   * `segments` / `speakers` / `transcript` update until reset(), one in
+   * `interim` or `error` dropped that update. The Core replaces each with
+   * U+FFFD, as `String.prototype.toWellFormed` does.
+   */
+  it("an unpaired surrogate in a segment, the interim or an error does not block later updates", async () => {
+    const con = captureConsole();
+    let handlers: RealtimeSessionHandlers | undefined;
+    const session: IRealtimeSession = { feedAudio: () => {}, stop: async () => {}, abort: () => {} };
+    const relay = createAmiVoiceRelayServer({
+      createProvider: () => ({
+        openRealtimeSession: async (_o, h) => { handlers = h; return session; },
+        recognizeFile: async () => [],
+      }),
+    });
+    const pair = memoryTransportPair();
+    relay.handleControlConnection(pair.server);
+    const { proxy, values } = connectClient(pair);
+    await proxy.invoke("start");
+
+    handlers!.onInterim({ text: "途\uD800", tokens: [] });
+    await vi.waitFor(() => expect(values.interim).toBe("途\uFFFD"));
+    handlers!.onFinal({
+      text: "一\uD800", confidence: 0.5, starttime: 0, endtime: 1, utteranceid: "u\uDC00",
+      tokens: [{ written: "\uDC00一", spoken: "いち\uD83D", confidence: 0.5, starttime: 0, endtime: 1, label: "spk\uD800", language: "ja\uDC00" }],
+    });
+    handlers!.onFinal({ text: "二😀", confidence: 0.8, starttime: 1, endtime: 2, tokens: [] });
+
+    await vi.waitFor(() => expect((values.segments as unknown[]).length).toBe(2));
+    expect(values.segments).toStrictEqual([
+      {
+        text: "一\uFFFD", confidence: 0.5, starttime: 0, endtime: 1, utteranceid: "u\uFFFD",
+        tokens: [{ written: "\uFFFD一", spoken: "いち\uFFFD", confidence: 0.5, starttime: 0, endtime: 1, label: "spk\uFFFD", language: "ja\uFFFD" }],
+      },
+      // A pair is left alone.
+      { text: "二😀", confidence: 0.8, starttime: 1, endtime: 2, tokens: [] },
+    ]);
+    expect(values.speakers).toStrictEqual([
+      { label: "spk\uFFFD", text: "一\uFFFD", starttime: 0, endtime: 1, confidence: 0.5 },
+      { label: "", text: "二😀", starttime: 1, endtime: 2, confidence: 0.8 },
+    ]);
+    expect(values.transcript).toBe("一\uFFFD二😀");
+
+    handlers!.onError(Object.assign(new AmiVoiceError("<", "socket said \uD800"), { name: "Error\uDC00" }));
+    await vi.waitFor(() => expect(values.error).toMatchObject({ name: "Error\uFFFD", message: "socket said \uFFFD", code: "upstream" }));
+    expect(con.wireDrops()).toEqual([]);
+  });
 });
 
 /**
@@ -323,6 +373,18 @@ describe("direct: a custom prepareDirectSession result is normalized before it c
     );
   });
 
+  it("a field holding an unpaired surrogate (not a JsonValue since remote 0.13) rejects the same way, without its value", async () => {
+    const { proxy, pair } = directSetup(customDirect(async () => ({ endpoint: ENDPOINT, sCommand: `${S}\uD800` })));
+
+    const err = await rejectionOf(proxy.invoke("start"));
+    expect(err.code).toBe("invalid-param");
+    expect(err.message).toBe(
+      "prepareDirectSession() must resolve { endpoint, sCommand } as non-empty strings; sCommand holds an unpaired surrogate",
+    );
+    expect(pair.wire.join("\n")).not.toContain("ONE-TIME");
+    expect(pair.wire.join("\n")).not.toContain("WC_BINDABLE_INVALID_RETURN_VALUE");
+  });
+
   it("the browser's in-page Core publishes that cause as its JSON-safe error", async () => {
     const { proxy } = directSetup(customDirect(async () => ({ endpoint: ENDPOINT })));
     const core = new AmiVoiceCore(new DirectBrowserProvider(() => proxy.invoke("start") as Promise<DirectSessionInfo>));
@@ -337,10 +399,12 @@ describe("direct: a custom prepareDirectSession result is normalized before it c
 });
 
 /**
- * `@wc-bindable/remote` 0.10's shell puts `error.stack` on every `throw` it
- * sends (wc-bindable-protocol#38), so a direct-mode mint failure delivered the
- * SERVER's stack trace to the browser. The server helper now strips it from the
- * wire — the thrown error and the server log keep it.
+ * `@wc-bindable/remote` 0.10's shell put `error.stack` (and the `cause` chain)
+ * on every `throw` it sent (wc-bindable-protocol#38), so a direct-mode mint
+ * failure delivered the SERVER's stack trace to the browser. Since 0.11 the
+ * shell omits both unless asked to; the server helper's shell asks, so that its
+ * log keeps them, and the helper strips them from the wire — the thrown error
+ * and the server log keep them.
  */
 describe("server stack traces stay on the server (wc-bindable-protocol#38)", () => {
   /** Real provider whose `issue_service_authorization` call fails with HTTP `status`. */
@@ -522,7 +586,7 @@ describe("server stack traces stay on the server (wc-bindable-protocol#38)", () 
 /**
  * `AmiVoiceCore.originalError` — the exception behind `error` (same name and
  * meaning as s3-uploader's `S3Core.originalError`). It is for server-side
- * logging / monitoring only: never declared in `wcBindable`, so the REAL 0.10
+ * logging / monitoring only: never declared in `wcBindable`, so the REAL
  * shell never puts it in a `sync`, an `update` or a `throw`, and refuses it as
  * a command or an input. Its `message` / `stack` are APPKEY-redacted by `toError`.
  */

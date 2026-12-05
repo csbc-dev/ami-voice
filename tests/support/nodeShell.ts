@@ -4,7 +4,7 @@ import { vi } from "vitest";
  * Just enough `HTMLElement` to run the `<ami-voice>` Shell under Node: attributes
  * plus the (native) EventTarget it dispatches `ami-voice:*` on. The test drives
  * the custom-element lifecycle hooks by hand; everything else — the control and
- * audio WebSockets (Node's native `WebSocket`), the 0.10 proxies, the relay
+ * audio WebSockets (Node's native `WebSocket`), the remote proxies, the relay
  * helper, the provider loop, the fake AmiVoice — is real. Only the browser mic
  * (`getUserMedia` / `AudioWorklet`) is stubbed; Playwright covers it.
  */

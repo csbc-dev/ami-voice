@@ -1,6 +1,7 @@
 import type {
   RecognitionOptions, RecognitionSegment, RecognitionToken, InterimResult,
 } from "../types.js";
+import { toWellFormed } from "../wellFormed.js";
 
 /**
  * AmiVoice realtime ("Wnn") command/event protocol helpers.
@@ -87,8 +88,9 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
+/** A string, made well-formed (`toWellFormed`); anything else `""`. */
 function str(v: unknown): string {
-  return typeof v === "string" ? v : "";
+  return typeof v === "string" ? toWellFormed(v) : "";
 }
 
 function normalizeTokens(raw: unknown): RecognitionToken[] {
@@ -102,8 +104,8 @@ function normalizeTokens(raw: unknown): RecognitionToken[] {
       starttime: num(tok.starttime),
       endtime: num(tok.endtime),
     };
-    if (typeof tok.label === "string") token.label = tok.label;
-    if (typeof tok.language === "string") token.language = tok.language;
+    if (typeof tok.label === "string") token.label = toWellFormed(tok.label);
+    if (typeof tok.language === "string") token.language = toWellFormed(tok.language);
     return token;
   });
 }
@@ -134,7 +136,7 @@ export function toSegment(payload: RawPayload): RecognitionSegment {
     endtime: num(r.endtime),
     tokens: normalizeTokens(r.tokens),
   };
-  if (typeof payload.utteranceid === "string") segment.utteranceid = payload.utteranceid;
+  if (typeof payload.utteranceid === "string") segment.utteranceid = toWellFormed(payload.utteranceid);
   return segment;
 }
 
@@ -143,14 +145,15 @@ export function toSegment(payload: RawPayload): RecognitionSegment {
  * `IAmiVoiceProvider` hands the Core via `onFinal` / `recognizeFile` — to exactly
  * the public `RecognitionSegment` model, with the same `num()` / `str()` / token
  * rules `toSegment` applies to raw `A` payloads (non-finite → 0, non-string → "",
- * optional `utteranceid` / `label` / `language` OMITTED unless a string, unknown
- * keys dropped).
+ * an unpaired surrogate in a string → U+FFFD, optional `utteranceid` / `label` /
+ * `language` OMITTED unless a string, unknown keys dropped).
  *
  * The Core runs every finalized segment through this (SPEC §8) because
  * `segments` / `speakers` cross the `@wc-bindable/remote` wire as strict
  * `JsonValue`s: a single `utteranceid: undefined` or `confidence: NaN` would make
- * remote ≥ 0.10 drop EVERY later `segments` update until `reset()`. Idempotent on
- * segments `toSegment` already produced.
+ * remote ≥ 0.10 drop EVERY later `segments` update until `reset()`, and so would
+ * an unpaired surrogate in any string since 0.13. Idempotent on segments
+ * `toSegment` already produced.
  */
 export function normalizeSegment(raw: unknown): RecognitionSegment {
   const r = (raw ?? {}) as RawResult & { utteranceid?: unknown };
@@ -161,7 +164,7 @@ export function normalizeSegment(raw: unknown): RecognitionSegment {
     endtime: num(r.endtime),
     tokens: normalizeTokens(r.tokens),
   };
-  if (typeof r.utteranceid === "string") segment.utteranceid = r.utteranceid;
+  if (typeof r.utteranceid === "string") segment.utteranceid = toWellFormed(r.utteranceid);
   return segment;
 }
 

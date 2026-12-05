@@ -10,6 +10,7 @@ import { toSerializedError, toError } from "../normaliseError.js";
 import { AmiVoiceError } from "../errorCodes.js";
 import { toSpeakerSegment } from "../speakerView.js";
 import { normalizeSegment } from "../protocol/wnnProtocol.js";
+import { toWellFormed } from "../wellFormed.js";
 import { DEFAULT_CODEC } from "../audio/pcmEncoder.js";
 
 /** Default `engine` (`grammar_file_names`) — what a `null` / `undefined` / `""` write restores (SPEC §7.2). */
@@ -36,7 +37,9 @@ function orDefault<T extends string>(v: T | null | undefined, fallback: T): T {
  * they are dropped here instead, so no stray field reaches the browser either.
  * A missing / non-string / empty `endpoint` or `sCommand` cannot be repaired: it
  * is rejected with an error naming the field and its type — never its value,
- * since `sCommand` carries the one-time APPKEY.
+ * since `sCommand` carries the one-time APPKEY. So is one holding an unpaired
+ * surrogate, which remote ≥ 0.13 refuses as a `JsonValue`: replacing it
+ * (`toWellFormed`) would alter the credential.
  */
 function toDirectSessionInfo(raw: unknown): DirectSessionInfo {
   const typeOf = (v: unknown): string => (v === null ? "null" : Array.isArray(v) ? "an array" : typeof v);
@@ -50,6 +53,7 @@ function toDirectSessionInfo(raw: unknown): DirectSessionInfo {
     const v = info[key];
     if (typeof v !== "string") problems.push(`${key} is ${typeOf(v)}`);
     else if (v === "") problems.push(`${key} is empty`);
+    else if (toWellFormed(v) !== v) problems.push(`${key} holds an unpaired surrogate`);
   }
   if (problems.length > 0) throw new AmiVoiceError("^", `${contract}; ${problems.join(", ")}`);
   return { endpoint: info.endpoint as string, sCommand: info.sCommand as string };
@@ -366,8 +370,10 @@ export class AmiVoiceCore extends EventTarget {
       onSegmentStart: () => { /* S — reserved for VAD-driven UI hooks */ },
       onSegmentEnd: () => { /* E — reserved for VAD-driven UI hooks */ },
       onRecognitionStart: () => { /* C */ },
-      // A custom provider's interim may lack `text`; keep `interim` a string.
-      onInterim: (r) => { if (current()) this._setInterim(typeof r?.text === "string" ? r.text : ""); },
+      // A custom provider's interim may lack `text`; keep `interim` a string,
+      // and a well-formed one: remote ≥ 0.13 drops an update holding an
+      // unpaired surrogate (`toWellFormed`).
+      onInterim: (r) => { if (current()) this._setInterim(typeof r?.text === "string" ? toWellFormed(r.text) : ""); },
       onFinal: (r) => { if (current()) this._appendFinal(r); },
       onError: (e) => { if (current()) this._setError(e); },
       onClose: () => { if (current()) this._teardownSession(); },
@@ -376,9 +382,10 @@ export class AmiVoiceCore extends EventTarget {
 
   /**
    * Append one finalized segment. It is re-normalized first (`normalizeSegment`)
-   * because a custom provider may hand over `utteranceid: undefined` or a NaN
-   * `confidence`; one such non-JsonValue entry in `segments` would make remote
-   * ≥ 0.10 drop every later `segments` / `speakers` update until `reset()`.
+   * because a custom provider may hand over `utteranceid: undefined`, a NaN
+   * `confidence` or a string with an unpaired surrogate; one such non-JsonValue
+   * entry in `segments` would make remote ≥ 0.10 (≥ 0.13 for the surrogate)
+   * drop every later `segments` / `speakers` update until `reset()`.
    * Returns the normalized segment.
    */
   private _appendFinal(raw: RecognitionSegment): RecognitionSegment {

@@ -139,8 +139,9 @@ describe("browser-direct end-to-end (ADR 0006)", () => {
     controlWs.close();
   });
 
-  // @wc-bindable/remote 0.10 puts `error.stack` on every `throw` it sends
-  // (wc-bindable-protocol#38); the helper strips it before the wire.
+  // The helper's shell opts in to `includeStack` / `includeCause` so its log
+  // gets them (remote ≥ 0.11 omits both by default, wc-bindable-protocol#38),
+  // and the helper strips them before the wire.
   it("a mint failure reaches the browser without the server's stack; the server log keeps it", async () => {
     fake = await startFakeAmiVoice();
     const events: AmiVoiceServerLogEvent[] = [];

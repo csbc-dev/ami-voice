@@ -15,7 +15,7 @@ import { memoryTransportPair, captureConsole, scriptedUpstream, type MemoryTrans
 import { leaksOf } from "./support/reachableStrings";
 
 /**
- * Regression suite for `@wc-bindable/remote` 0.10's strict JsonValue gate, run
+ * Regression suite for `@wc-bindable/remote`'s strict JsonValue gate (≥ 0.10), run
  * through the REAL `RemoteShellProxy` (producer) and `RemoteCoreProxy`
  * (consumer) over a JSON-serializing in-memory transport.
  *
@@ -337,10 +337,12 @@ describe("direct: a custom prepareDirectSession result is normalized before it c
 });
 
 /**
- * `@wc-bindable/remote` 0.10's shell puts `error.stack` on every `throw` it
- * sends (wc-bindable-protocol#38), so a direct-mode mint failure delivered the
- * SERVER's stack trace to the browser. The server helper now strips it from the
- * wire — the thrown error and the server log keep it.
+ * `@wc-bindable/remote` 0.10's shell put `error.stack` (and the `cause` chain)
+ * on every `throw` it sent (wc-bindable-protocol#38), so a direct-mode mint
+ * failure delivered the SERVER's stack trace to the browser. Since 0.11 the
+ * shell omits both unless asked to; the server helper's shell asks, so that its
+ * log keeps them, and the helper strips them from the wire — the thrown error
+ * and the server log keep them.
  */
 describe("server stack traces stay on the server (wc-bindable-protocol#38)", () => {
   /** Real provider whose `issue_service_authorization` call fails with HTTP `status`. */
@@ -522,7 +524,7 @@ describe("server stack traces stay on the server (wc-bindable-protocol#38)", () 
 /**
  * `AmiVoiceCore.originalError` — the exception behind `error` (same name and
  * meaning as s3-uploader's `S3Core.originalError`). It is for server-side
- * logging / monitoring only: never declared in `wcBindable`, so the REAL 0.10
+ * logging / monitoring only: never declared in `wcBindable`, so the REAL
  * shell never puts it in a `sync`, an `update` or a `throw`, and refuses it as
  * a command or an input. Its `message` / `stack` are APPKEY-redacted by `toError`.
  */

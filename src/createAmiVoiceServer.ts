@@ -84,7 +84,7 @@ export interface AmiVoiceRelayServerOptions {
   /**
    * Structured logger (Phase 3.5). Receives connection open/close, rejected audio
    * frames, emitted Core errors, the errors sent to the browser as a remote
-   * `throw` (with the server stack the browser no longer gets), and the throws
+   * `throw` (with the server stack and cause the browser does not get), and the throws
    * the helper catches in its own socket callbacks. Default: no-op.
    * Sensitive values (APPKEY, audio token, wire payloads) are never passed to it.
    * It is called from socket and event callbacks (the control socket's `close`,
@@ -165,32 +165,30 @@ function forTheBrowser(error: unknown): unknown {
 }
 
 /**
- * Wrap a control transport so that no SERVER stack trace or cause reaches the browser.
+ * Wrap a control transport so that no SERVER stack trace or cause reaches the
+ * browser, while the server log gets both.
  *
- * `@wc-bindable/remote` 0.10's `RemoteShellProxy` answers a command that throws
- * (or rejects) with a `throw` envelope whose error carries `stack` whenever the
- * thrown `error.stack` is a string — i.e. always, for an `Error` — and the same
- * for every `Error` in its `cause` chain, which it forwards too; it has no option
- * to leave either out. In
- * direct mode every mint failure is such a throw, so the browser received the
- * server's stack (file paths, module layout, dependency versions). `toError`
- * redacts the APPKEY from it, but the stack itself does not belong on an
- * untrusted wire (SPEC §17).
+ * Since 0.11 (wc-bindable-protocol#38) `RemoteShellProxy` leaves `stack` and
+ * `cause` out of a `throw` envelope unless it is constructed with
+ * `includeStack` / `includeCause`, and it logs nothing about the error it
+ * answers with. Its envelope is the only place the helper sees a failed call —
+ * a direct-mode mint failure, a custom session's `abort()` that throws — so
+ * the helper's shell opts in to both, with this wrapper as its transport:
+ * `onThrow` gets the envelope's error with them, for the server log, and the
+ * integrator's transport gets a copy without them (`forTheBrowser`). The opt-in
+ * and the wrapper go together: an opted-in shell on an unwrapped transport
+ * would send the server's stack (file paths, module layout, dependency
+ * versions) and cause chain to the browser (SPEC §17).
  *
- * Stripping it here — the last hop before the wire — instead of on the thrown
+ * Stripping here — the last hop before the wire — instead of on the thrown
  * error covers every `throw` this shell sends, whatever was thrown, by which
- * command (or input setter), with whatever `cause` chain, and does not depend on
- * how the shell reads `stack`. The `cause` chain is dropped as well: the spec's
- * Security note says producers SHOULD redact it by default on an untrusted
- * boundary. `name` / `message` / `code` cross unchanged
- * (`resultCode` / `retryable` never ride the envelope); the thrown error itself
- * is untouched, so an in-process caller of the Core — and the in-page Core of
- * local mode, which never passes through this helper — keeps its full stack.
- * `onThrow` sees the envelope's error BEFORE stripping, so the original stack
- * and cause can go to the server log.
- *
- * TODO: remove the stripping once `@wc-bindable/remote` no longer puts
- * `stack` / `cause` on the wire (wc-bindable-protocol#38).
+ * command (or input setter), with whatever `cause` chain. The `cause` chain is
+ * dropped as well: the spec's Security note says producers SHOULD redact it by
+ * default on an untrusted boundary. `name` / `message` / `code` cross,
+ * redacted (`resultCode` / `retryable` never ride the envelope); the thrown
+ * error itself is untouched, so an in-process caller of the Core — and the
+ * in-page Core of local mode, which never passes through this helper — keeps
+ * its full stack.
  *
  * The same wrapper keeps the shell's close handler from throwing (SPEC §18).
  * `RemoteShellProxy` disposes itself when the transport reports its close,
@@ -199,8 +197,7 @@ function forTheBrowser(error: unknown): unknown {
  * before the integrator does). A `dispose()` that throws there is the server
  * process's uncaught exception, and the socket's later `close` listeners
  * never run — the integrator's, which calls the session's `dispose()`, so the
- * Core would never be aborted. `onCloseThrow` logs it instead. This part stays
- * when the TODO above is done.
+ * Core would never be aborted. `onCloseThrow` logs it instead.
  */
 function withoutThrowInternals(
   transport: ServerTransport,
@@ -317,7 +314,16 @@ export function createAmiVoiceRelayServer(
           log(record);
         } catch { /* the reply still goes out */ }
       };
-      const shell = new RemoteShellProxy(core, withoutThrowInternals(transport, onThrow, logThrown));
+      // `includeStack` / `includeCause`: the shell's own transport is the
+      // in-process `withoutThrowInternals` wrapper, not the wire. The shell puts
+      // the thrown error's stack and cause on the envelope it hands the wrapper,
+      // `onThrow` logs them, and the wrapper sends the browser a copy without
+      // them. The two go together: never opt in on an unwrapped transport.
+      const shell = new RemoteShellProxy(
+        core,
+        withoutThrowInternals(transport, onThrow, logThrown),
+        { includeStack: true, includeCause: true },
+      );
       // Log emitted Core errors (normalized code + message only — never payloads).
       // The detail is the Core's JSON-safe `SerializedError` — the same object the
       // shell forwards to the browser as the `error` update (SPEC §17). The

@@ -16,7 +16,7 @@ import { reachableStrings } from "./support/reachableStrings";
 
 /**
  * A realtime socket that throws AFTER the handshake, or reports `open` after
- * the handshake settled, run through the REAL `@wc-bindable/remote` 0.10
+ * the handshake settled, run through the REAL `@wc-bindable/remote`
  * `RemoteShellProxy` / `RemoteCoreProxy` (in-memory transport), the real
  * server helper (`createAmiVoiceRelayServer`, its binary audio channel
  * included), the real `AmiVoiceProvider` / `DirectBrowserProvider`, and the

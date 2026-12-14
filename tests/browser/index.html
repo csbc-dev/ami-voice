@@ -56,6 +56,7 @@
       // null detail ("no error"); only surface a truthy error.
       const d = e.detail;
       out("error").textContent = d ? String(d.message || d) : "";
+      out("error").dataset.code = d && d.code ? String(d.code) : "";
     });
 
     // `?presync`: connect the element and call start() in the same task — the

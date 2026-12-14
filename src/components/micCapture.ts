@@ -1,4 +1,4 @@
-import { encodeLSB16K, frameLevel } from "../audio/pcmEncoder.js";
+import { createLSB16KEncoder, frameLevel } from "../audio/pcmEncoder.js";
 import { PCM_WORKLET_NAME, pcmWorkletSource } from "../audio/worklet.js";
 import { raiseError } from "../raiseError.js";
 
@@ -7,7 +7,13 @@ export interface MicCaptureHandlers {
   onFrame(bytes: Uint8Array): void;
   /** RMS input level for a mic meter. */
   onLevel(level: number): void;
-  /** Capture-path failure (getUserMedia denial, AudioWorklet load error, …). */
+  /**
+   * The capture failed AFTER it started: a frame that could not be encoded,
+   * the microphone track ending (the device was removed, the permission was
+   * revoked), the audio context leaving `running`. Reported once; the capture
+   * delivers nothing afterwards, and the Shell ends the session (SPEC §13).
+   * A failure while starting rejects `start()` instead.
+   */
   onError(err: unknown): void;
 }
 
@@ -51,6 +57,20 @@ export class MicCapture {
 
     const ctx = new AudioContext();
     this._ctx = ctx;
+    // The encoder carries the resampling position across frames (SPEC §13). It
+    // refuses an input rate below 16 kHz here, once, before anything streams:
+    // checked per frame, a low-rate context raised one error per 128-sample
+    // frame (hundreds a second) while the session and the mic stayed up.
+    let encode: (frame: Float32Array) => Uint8Array;
+    try {
+      encode = createLSB16KEncoder(ctx.sampleRate);
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
+    // A context created outside a user gesture starts `suspended` and delivers
+    // no frames; ask once (not awaited: without a gesture it may never settle).
+    if (ctx.state === "suspended") void ctx.resume?.().catch(() => { /* stays suspended */ });
 
     const blobUrl = URL.createObjectURL(
       new Blob([pcmWorkletSource], { type: "application/javascript" }),
@@ -74,14 +94,38 @@ export class MicCapture {
 
     const node = new AudioWorkletNode(ctx, PCM_WORKLET_NAME);
     this._node = node;
+    // One report per capture, and nothing after it: the Shell tears the capture
+    // down in response, but a frame already queued must not raise it again.
+    let failed = false;
+    const fail = (err: unknown): void => {
+      if (failed || generation !== this._generation) return;
+      failed = true;
+      handlers.onError(err);
+    };
     node.port.onmessage = (event: MessageEvent): void => {
+      if (failed) return;
       try {
         const frame = event.data as Float32Array;
         handlers.onLevel(frameLevel(frame));
-        handlers.onFrame(encodeLSB16K(frame, ctx.sampleRate));
+        const bytes = encode(frame);
+        if (bytes.length > 0) handlers.onFrame(bytes);
       } catch (err) {
-        handlers.onError(err);
+        fail(err);
       }
+    };
+    // The capture can end without this class stopping it: the device is
+    // unplugged or the permission revoked (the track's `ended`), or the context
+    // is suspended / interrupted / closed by the platform. No frame follows, so
+    // the session would sit `recognizing` with a silent mic until AmiVoice's 60 s
+    // without data. `stop()` detaches both listeners before it ends the track
+    // and closes the context itself.
+    for (const track of stream.getAudioTracks?.() ?? []) {
+      track.onended = () => fail(new Error("the microphone track ended (the device was removed or its permission revoked)"));
+    }
+    let wasRunning = ctx.state === "running";
+    ctx.onstatechange = () => {
+      if (ctx.state === "running") { wasRunning = true; return; }
+      if (wasRunning) fail(new Error(`the audio context stopped running (${ctx.state})`));
     };
 
     const source = ctx.createMediaStreamSource(stream);
@@ -100,7 +144,8 @@ export class MicCapture {
       this._node.disconnect();
     }
     this._source?.disconnect();
-    this._stream?.getTracks().forEach((track) => track.stop());
+    if (this._ctx) this._ctx.onstatechange = null;
+    this._stream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     void this._ctx?.close().catch(() => { /* already closing */ });
     this._node = null;
     this._source = null;

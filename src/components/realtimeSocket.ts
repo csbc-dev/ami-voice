@@ -1,4 +1,5 @@
 import { runRealtimeSession, wrapWebSocket, type RealtimeSocket } from "../protocol/realtimeSession.js";
+import { AmiVoiceError } from "../errorCodes.js";
 import type {
   IAmiVoiceProvider, IRealtimeSession, RealtimeSessionHandlers,
   RecognitionSegment, DirectSessionInfo,
@@ -76,7 +77,14 @@ export class DirectBrowserProvider implements IAmiVoiceProvider {
   ): Promise<IRealtimeSession> {
     // `_options` is ignored: the server already baked the approved params into
     // `sCommand` (Core authority is advisory in direct mode — docs/adr/0006).
-    const info = await this._requestSession();
+    const info = await this._requestSession() as DirectSessionInfo | null | undefined;
+    // The server Core answers `null` instead of a session when it refuses the
+    // start: it is still busy with an earlier one (a mint in flight). Used as a
+    // session, that `null` became the WebSocket URL ("Invalid URL").
+    if (!info || typeof info.endpoint !== "string" || !info.endpoint
+      || typeof info.sCommand !== "string" || !info.sCommand) {
+      throw new AmiVoiceError("c", "the server opened no direct session: it is still busy with an earlier start");
+    }
     return openDirectRealtimeSession(
       { ...info, socketFactory: this._socketFactory, stopTimeoutMs: this._stopTimeoutMs },
       handlers,

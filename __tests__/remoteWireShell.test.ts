@@ -12,6 +12,8 @@ import {
   memoryTransportPair, captureConsole, scriptedUpstream, fakeUpstream, type MemoryTransportPair,
 } from "./support/memoryTransport";
 import { runRealtimeSession } from "../src/protocol/realtimeSession";
+import { MicCapture, type MicCaptureHandlers } from "../src/components/micCapture";
+import { DirectBrowserProvider } from "../src/components/realtimeSocket";
 
 /**
  * Element-level (`<ami-voice>`) regression suite against the REAL
@@ -355,21 +357,47 @@ function recordingProvider() {
  * subprotocol — SPEC §11.3) is accepted only for a live session token, and every
  * `send()` lands in that session's `core.feedAudio`. The control channel (no
  * subprotocol) stays inert — its traffic rides the in-memory transport.
+ *
+ * Like a real socket, a close from either end is reported to BOTH ends, later
+ * (a microtask): the server end's `onclose` with the code (1005 for a plain
+ * `close()`), the client end's `onclose`. `audioSockets` lists the client
+ * ends; `fail(code)` closes one from outside, as a dropped connection does.
  */
+interface AudioClientEnd { readyState: number; fail(code: number): void }
+const audioSockets: AudioClientEnd[] = [];
 function routeAudioTo(relay: AmiVoiceRelayServer): void {
-  type ServerEnd = { onmessage: ((e: { data: unknown }) => void) | null; close(): void };
+  type ServerEnd = {
+    onmessage: ((e: { data: unknown }) => void) | null;
+    onclose: ((e: { code?: number }) => void) | null;
+    close(): void;
+  };
+  audioSockets.length = 0;
   class AudioRoutingWebSocket extends InertWebSocket {
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
     private _server: ServerEnd | null = null;
     constructor(url: string, protocols?: unknown) {
       super(url, protocols);
       if (!Array.isArray(protocols)) return; // the control channel
-      const server: ServerEnd = { onmessage: null, close: () => { this.readyState = 3; } };
+      const server: ServerEnd = { onmessage: null, onclose: null, close: () => this._closed(1005) };
       this.readyState = 1; // OPEN
       this._server = server;
-      relay.handleAudioConnection(server, String(protocols[0]));
+      audioSockets.push(this);
+      if (!relay.handleAudioConnection(server, String(protocols[0]))) this._closed(1005);
     }
+    private _closed(code: number): void {
+      const server = this._server;
+      if (!server) return;
+      this._server = null;
+      this.readyState = 3;
+      queueMicrotask(() => {
+        server.onclose?.({ code });
+        this.onclose?.();
+      });
+    }
+    fail(code: number): void { this._closed(code); }
     override send(data?: unknown): void { this._server?.onmessage?.({ data }); }
-    override close(): void { this.readyState = 3; this._server = null; }
+    override close(): void { this._closed(1005); }
   }
   vi.stubGlobal("WebSocket", AudioRoutingWebSocket);
 }
@@ -1020,5 +1048,592 @@ describe("<ami-voice> engine=\"\" / codec=\"\" mean the default in every mode (S
     expect(upstream.conns[0].start).toBe("s LSB16K -a-general authorization=K");
     expect(el.recognizing).toBe(true);
     expect(errors).toEqual([]);
+  });
+});
+
+// ── channel loss, capture failure, Shell-raised errors (SPEC §10, §10.4, §13, §17) ──
+
+/** Internals the tests below look at. */
+type LossShell = Shell & {
+  interim: string;
+  _mic: { stop(): void } | null;
+  _proxy: unknown;
+};
+
+const finalSegment = (text: string) => ({ text, confidence: 0.9, starttime: 0, endtime: 1, tokens: [] });
+
+/** A relay element on a recording provider; `micStop` is its capture's `stop()`. */
+function relayElement(attrs: Record<string, string> = {}) {
+  const rec = recordingProvider();
+  const server = relayServer(rec.provider);
+  routeAudioTo(server.relay);
+  const el = mount(server.pair, attrs) as LossShell;
+  const mic = stubMic(el);
+  const micStop = vi.fn();
+  el._mic = { stop: micStop };
+  const errors = errorsOf(el);
+  return { rec, ...server, el, mic, micStop, errors };
+}
+
+/** A fresh server for the element's NEXT control connection. */
+function nextRelayServer(rec: ReturnType<typeof recordingProvider>) {
+  const server = relayServer(rec.provider);
+  routeAudioTo(server.relay);
+  h.client = server.pair.client;
+  return server;
+}
+
+/**
+ * The element never listened for the control channel's close. With the
+ * control socket gone it stayed `recognizing` / `connected` with no error, the
+ * mic kept running, and every later `start()` failed ("Transport closed") until
+ * the element was re-inserted.
+ */
+describe("<ami-voice> relay: the control channel is lost (SPEC §10.4)", () => {
+  it("under a live session: mic and audio channel stop, the element goes idle with one `channel-lost`", async () => {
+    const { rec, pair, ctrl, el, micStop, errors } = relayElement();
+    await synced(el);
+    el.engine = "-a-medical";
+    await el.start();
+    rec.log.handlers[0].onFinal(finalSegment("確定。"));
+    rec.log.handlers[0].onInterim({ text: "かせつ", tokens: [] });
+    await vi.waitFor(() => expect(el.interim).toBe("かせつ"));
+    const audio = audioSockets[0];
+    const changes: string[] = [];
+    for (const name of ["recognizing", "connected", "interim", "transcript"]) {
+      el.addEventListener(`ami-voice:${name}-changed`, (e) => changes.push(`${name}=${JSON.stringify((e as CustomEvent).detail)}`));
+    }
+
+    pair.close();   // the control socket dropped …
+    ctrl.dispose(); // … which the integrator's `close` listener answers on the server
+
+    // At once: nothing more can arrive on that connection.
+    expect(el.recognizing).toBe(false);
+    expect(el.connected).toBe(false);
+    expect(el.loading).toBe(false);
+    expect(el.interim).toBe("");
+    expect(el.transcript).toBe("確定。"); // finalized text stays on display
+    expect(changes.sort()).toEqual(["connected=false", "interim=\"\"", "recognizing=false"]);
+    expect(el._dataPlaneLive).toBe(false);
+    expect(micStop).toHaveBeenCalledTimes(1);
+    expect(audio.readyState).toBe(3);
+    expect(el._proxy).toBeNull();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      name: "AmiVoiceError", code: "channel-lost", message: "the control channel closed; the recognition session has ended",
+    });
+    expect(rec.live()).toBe(0);
+
+    // The next start() opens a new connection; the cached inputs are replayed to its Core.
+    const second = nextRelayServer(rec);
+    await el.start();
+
+    expect(el.recognizing).toBe(true);
+    expect(second.ctrl.core.recognizing).toBe(true);
+    expect(second.ctrl.core.engine).toBe("-a-medical");
+    expect(el.error).toBeNull();
+    expect(rec.live()).toBe(1);
+    expect(el.transcript).toBe(""); // a new connection is a new Core: its history starts empty
+  });
+
+  it("while idle: nothing is reported, and the next start() reconnects", async () => {
+    const { rec, pair, ctrl, el, errors } = relayElement();
+    await synced(el);
+
+    pair.close();
+    ctrl.dispose();
+
+    expect(errors).toEqual([]);
+    expect(el._proxy).toBeNull();
+    const second = nextRelayServer(rec);
+    await el.start();
+    expect(el.recognizing).toBe(true);
+    expect(second.ctrl.core.recognizing).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  it("while a start() waits for its reply: that start ends with one `channel-lost`, and no mic", async () => {
+    const { pair, ctrl, el, errors } = relayElement();
+    await synced(el);
+
+    const starting = el.start();
+    pair.close();
+    ctrl.dispose();
+    await starting;
+
+    expect(el._startMic).not.toHaveBeenCalled();
+    expect(el._dataPlaneLive).toBe(false);
+    expect(el.recognizing).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "channel-lost" });
+  });
+
+  it("stop() / abort() after the loss raise nothing more; reset() clears what the element still shows", async () => {
+    const { rec, pair, ctrl, el, errors } = relayElement();
+    await synced(el);
+    await el.start();
+    rec.log.handlers[0].onFinal(finalSegment("確定。"));
+    await vi.waitFor(() => expect(el.transcript).toBe("確定。"));
+    pair.close();
+    ctrl.dispose();
+
+    await el.stop();
+    el.abort();
+    await settle();
+    expect(errors).toHaveLength(1); // no "Transport closed"
+
+    el.reset();
+    expect(el.transcript).toBe("");
+    expect(el.error).toBeNull();
+  });
+
+  it("a call the server never answers (30 s) is a lost channel too", async () => {
+    const { ctrl, el, errors } = relayElement();
+    await synced(el);
+    await el.start();
+    vi.spyOn(ctrl.core, "stop").mockReturnValue(new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      const stopping = el.stop();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await stopping;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(el.recognizing).toBe(false);
+    expect(el._proxy).toBeNull();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "channel-lost" });
+  });
+
+  it("a call the Core REFUSES is not a lost channel: the connection stays", async () => {
+    const { ctrl, el, errors } = relayElement();
+    await synced(el);
+    await el.start();
+    vi.spyOn(ctrl.core, "stop").mockRejectedValue(new Error("stop refused"));
+
+    await el.stop();
+
+    expect(el._proxy).not.toBeNull();
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("stop refused");
+  });
+});
+
+/**
+ * The two relay channels did not end together. An audio channel that
+ * closed (or was refused) left the session `recognizing` on both sides, with
+ * the mic producing frames that went nowhere and no error.
+ */
+describe("<ami-voice> relay: the audio channel is lost (SPEC §10)", () => {
+  it("dropped under a live session: the session ends on both sides, with one `channel-lost`", async () => {
+    const { rec, ctrl, relay, el, micStop, errors } = relayElement();
+    await synced(el);
+    await el.start();
+
+    audioSockets[0].fail(1006);
+    await settle();
+
+    expect(el.recognizing).toBe(false);
+    expect(ctrl.core.recognizing).toBe(false);
+    expect(rec.live()).toBe(0);
+    expect(relay.sessionCount()).toBe(0);
+    expect(el._dataPlaneLive).toBe(false);
+    expect(micStop).toHaveBeenCalled();
+    // The server saw the same close and published it: the element does not add a second error.
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "channel-lost", message: "the audio channel closed unexpectedly" });
+  });
+
+  it("refused by the server: the session is ended and the element reports it", async () => {
+    const { rec, ctrl, relay, el, micStop, errors } = relayElement();
+    vi.spyOn(relay, "handleAudioConnection").mockImplementation((socket) => { socket.close(); return false; });
+    await synced(el);
+
+    await el.start();
+    await settle();
+
+    expect(el.recognizing).toBe(false);
+    expect(ctrl.core.recognizing).toBe(false);
+    expect(rec.live()).toBe(0);
+    expect(el._dataPlaneLive).toBe(false);
+    expect(micStop).toHaveBeenCalled();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      code: "channel-lost", message: "the audio channel closed while the session was live",
+    });
+  });
+
+  it("the Shell's own close of the audio channel (stop / abort / reset) is not a failure", async () => {
+    const { rec, el, errors } = relayElement();
+    await synced(el);
+    for (const end of ["stop", "abort", "reset"] as const) {
+      await el.start();
+      expect(el.recognizing).toBe(true);
+      await el[end]();
+      await settle();
+      expect(rec.live()).toBe(0);
+    }
+    expect(errors).toEqual([]);
+  });
+});
+
+/** The capture's `onError` (SPEC §13): the Shell ends the session instead of leaving a silent mic. */
+describe("<ami-voice>: the capture fails after it started (SPEC §13)", () => {
+  function capture() {
+    let handlers: MicCaptureHandlers | undefined;
+    vi.spyOn(MicCapture.prototype, "start").mockImplementation(async (hs) => { handlers = hs; });
+    const stop = vi.spyOn(MicCapture.prototype, "stop").mockImplementation(() => {});
+    return { fail: (e: unknown): void => handlers!.onError(e), stop };
+  }
+
+  it("relay: one error, the capture stopped, the session flushed and ended", async () => {
+    const rec = recordingProvider();
+    const { pair, ctrl, relay } = relayServer(rec.provider);
+    routeAudioTo(relay);
+    const el = mount(pair);
+    const errors = errorsOf(el);
+    const cap = capture();
+    await synced(el);
+    await el.start();
+    expect(el.recognizing).toBe(true);
+
+    cap.fail(new Error("the microphone track ended"));
+    await settle();
+
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("the microphone track ended");
+    expect(cap.stop).toHaveBeenCalled();
+    expect(el._dataPlaneLive).toBe(false);
+    expect(el.recognizing).toBe(false);
+    expect(ctrl.core.recognizing).toBe(false);
+    expect(rec.live()).toBe(0);
+    expect((el.error as Error).message).toBe("the microphone track ended"); // not wiped by the stop
+  });
+
+  it("local: the in-page session is flushed and ended, and its trailing result kept", async () => {
+    const upstream = fakeUpstream();
+    vi.stubEnv("AMIVOICE_APPKEY", "K");
+    vi.stubGlobal("WebSocket", upstream.WebSocketClass);
+    const el = document.createElement("ami-voice") as Shell;
+    el.setAttribute("mode", "local");
+    document.body.appendChild(el);
+    const errors = errorsOf(el);
+    const cap = capture();
+    await el.start();
+    expect(el.recognizing).toBe(true);
+
+    cap.fail(new Error("the audio context stopped running (interrupted)"));
+    await vi.waitFor(() => expect(el.recognizing).toBe(false));
+    await settle();
+
+    expect(errors).toHaveLength(1);
+    expect(upstream.live()).toBe(0);
+    expect(el.transcript).toBe("こんにちは");
+    expect(el._dataPlaneLive).toBe(false);
+  });
+});
+
+/**
+ * SPEC §17 says a Shell-raised failure is published on `error`. In relay
+ * mode the control channel's initial `sync` (`error: null`) arrived afterwards
+ * and wiped it: `[error, null]` within the first few hundred milliseconds.
+ */
+describe("<ami-voice> relay: an error the Shell raised survives the initial sync (SPEC §17)", () => {
+  it("a codec refusal raised before the sync stays; the next accepted start() clears it", async () => {
+    const rec = recordingProvider();
+    const { pair, relay } = relayServer(rec.provider);
+    routeAudioTo(relay);
+    const el = mount(pair, { codec: "MULAW" });
+    stubMic(el);
+    const events: unknown[] = [];
+    el.addEventListener("ami-voice:error", (e) => events.push((e as CustomEvent).detail));
+
+    await el.start(); // the README quick start: before the sync landed
+    expect(getErrorCode(el.error)).toBe("unsupported-format");
+    await synced(el);
+    await settle();
+
+    expect(getErrorCode(el.error)).toBe("unsupported-format");
+    expect(events).toHaveLength(1); // the error, and no `null` after it
+    expect(rec.log.opened).toBe(0);
+
+    el.codec = "LSB16K";
+    await el.start();
+    expect(el.recognizing).toBe(true);
+    expect(el.error).toBeNull();
+  });
+
+  it("reset() clears it", async () => {
+    const { pair } = relayServer(okProvider);
+    const el = mount(pair, { codec: "MULAW" });
+    await el.start();
+    await synced(el);
+    expect(getErrorCode(el.error)).toBe("unsupported-format");
+
+    el.reset();
+    await vi.waitFor(() => expect(el.error).toBeNull());
+  });
+
+  it("an error the Core publishes afterwards replaces it", async () => {
+    const { pair, ctrl } = relayServer(() => ({
+      openRealtimeSession: async () => { throw new AmiVoiceError("-", "illegal service authorization"); },
+      recognizeFile: async () => [],
+    }));
+    const el = mount(pair, { codec: "MULAW" });
+    await el.start();
+    await synced(el);
+
+    await ctrl.core.start(); // someone else's start on the same Core fails
+    await vi.waitFor(() => expect(getErrorCode(el.error)).toBe("auth"));
+  });
+});
+
+/**
+ * `start()` on an element that was never connected opened a session and
+ * a mic, but the listener that ends the data plane with the session is added
+ * on connect — after an upstream drop the mic and the audio channel stayed.
+ */
+describe("<ami-voice>: start() needs a connected element (SPEC §10.2)", () => {
+  it("never connected: refused with an error; no connection, no session, no mic", async () => {
+    const rec = recordingProvider();
+    const { pair, relay } = relayServer(rec.provider);
+    routeAudioTo(relay);
+    h.client = pair.client;
+    const el = document.createElement("ami-voice") as LossShell;
+    el.setAttribute("mode", "remote");
+    el.setAttribute("remote-url", "ws://localhost:0/ctl");
+    stubMic(el);
+
+    await el.start();
+
+    expect(el.error).toMatchObject({ name: "AmiVoiceError", code: "cancelled" });
+    expect((el.error as Error).message).toMatch(/not connected to a document/);
+    expect(el._proxy).toBeNull();
+    expect(el._startMic).not.toHaveBeenCalled();
+    expect(el._dataPlaneLive).toBe(false);
+    expect(rec.log.opened).toBe(0);
+
+    // Once connected, the same element starts (and the notice is cleared).
+    document.body.appendChild(el);
+    await el.start();
+    expect(el.recognizing).toBe(true);
+    expect(el.error).toBeNull();
+  });
+
+  it("removed from the document: refused as well", async () => {
+    const { rec, el } = relayElement();
+    await synced(el);
+    el.remove();
+
+    await el.start();
+
+    expect((el.error as Error).message).toMatch(/not connected to a document/);
+    expect(rec.log.opened).toBe(0);
+    expect(el._startMic).not.toHaveBeenCalled();
+  });
+
+  it("an unencodable codec is still reported first", async () => {
+    const el = document.createElement("ami-voice") as Shell;
+    el.setAttribute("mode", "remote");
+    el.codec = "MULAW";
+    await el.start();
+    expect(getErrorCode(el.error)).toBe("unsupported-format");
+  });
+});
+
+/**
+ * An input the Core refused kept its previous value on the
+ * server, and the next `start()` cleared the refusal from `error` and recorded
+ * with that previous value — `noLog = "true"` (a string) refused, then a
+ * session WITH logging.
+ */
+describe("<ami-voice>: inputs are applied before a start that depends on them (SPEC §7.2)", () => {
+  it("relay: an input the Core refused blocks start() until it is written again", async () => {
+    const { rec, ctrl, el, errors } = relayElement();
+    await synced(el);
+
+    (el as { noLog: unknown }).noLog = "true";
+    await vi.waitFor(() => expect(getErrorCode(el.error)).toBe("invalid-param"));
+    expect(ctrl.core.noLog).toBe(false);
+
+    await el.start();
+
+    expect(rec.log.opened).toBe(0);
+    expect(el._startMic).not.toHaveBeenCalled();
+    expect(el._dataPlaneLive).toBe(false);
+    expect(el.error).toMatchObject({ name: "AmiVoiceError", code: "invalid-param" });
+    expect((el.error as Error).message).toBe(
+      'start() refused: the input "noLog" was not applied (invalid noLog: expected a boolean, got string)',
+    );
+
+    el.noLog = true;
+    await el.start();
+
+    expect(rec.log.opened).toBe(1);
+    expect(rec.log.options[0].noLog).toBe(true);
+    expect(el.recognizing).toBe(true);
+    expect(el.error).toBeNull();
+    expect(errors).toHaveLength(2); // the refusal, then the refused start
+  });
+
+  it("relay: a refused write made right before start() is waited for, not raced", async () => {
+    const { rec, el } = relayElement();
+    await synced(el);
+
+    el.profileId = 'x" segmenterProperties="useDiarizer=1';
+    await el.start(); // the write's rejection has not arrived yet when this is called
+
+    expect(rec.log.opened).toBe(0);
+    expect((el.error as Error).message).toMatch(/^start\(\) refused: the input "profileId" was not applied/);
+    expect((el.error as Error).message).not.toMatch(/useDiarizer/); // the value is not quoted
+  });
+
+  it("relay: a valid write right before start() is in that session's options", async () => {
+    const { rec, el, errors } = relayElement();
+    await synced(el);
+
+    el.profileId = "p1";
+    el.segmenterProperties = "useDiarizer=1";
+    await el.start();
+
+    expect(rec.log.options[0]).toMatchObject({ profileId: "p1", segmenterProperties: "useDiarizer=1" });
+    expect(errors).toEqual([]);
+  });
+
+  it("relay: a refused input written before connect blocks the first start()", async () => {
+    const rec = recordingProvider();
+    const { pair, relay } = relayServer(rec.provider);
+    routeAudioTo(relay);
+    const el = mount(pair, {}, (pre) => { pre.engine = "-a-general noInputTimeout=1"; });
+    stubMic(el);
+
+    await el.start();
+
+    expect(rec.log.opened).toBe(0);
+    expect((el.error as Error).message).toMatch(/^start\(\) refused: the input "engine" was not applied/);
+  });
+
+  it("local: the in-page Core's refusal is published and blocks start() too", async () => {
+    const open = vi.spyOn(AmiVoiceProvider.prototype, "openRealtimeSession");
+    const el = document.createElement("ami-voice") as Shell;
+    el.setAttribute("mode", "local");
+    document.body.appendChild(el);
+    stubMic(el);
+
+    el.resultUpdatedInterval = -5;
+    expect(getErrorCode(el.error)).toBe("invalid-param");
+    expect(el._core!.resultUpdatedInterval).toBe(0);
+
+    await el.start();
+    expect(open).not.toHaveBeenCalled();
+    expect((el.error as Error).message).toMatch(/^start\(\) refused: the input "resultUpdatedInterval" was not applied/);
+
+    el.resultUpdatedInterval = 100;
+    expect(el._core!.resultUpdatedInterval).toBe(100);
+  });
+});
+
+/**
+ * In direct mode the control channel carries only the mint, so losing it
+ * went unnoticed: the in-page session ran on (up to AmiVoice's 24 h) with the
+ * server no longer able to see or end it.
+ */
+describe("<ami-voice> direct: the control channel is lost (SPEC §10.4)", () => {
+  const AMIVOICE_URL = "wss://amivoice.test/v1/";
+
+  function directElement(mint?: () => Promise<DirectSessionInfo>) {
+    const upstream = fakeUpstream();
+    const Upstream = upstream.WebSocketClass;
+    vi.stubGlobal("WebSocket", class {
+      static readonly OPEN = 1;
+      constructor(url: string, protocols?: unknown) {
+        return (url === AMIVOICE_URL ? new Upstream(url) : new InertWebSocket(url, protocols)) as never;
+      }
+    });
+    const makeServer = () => relayServer(() => ({
+      openRealtimeSession: async () => { throw new Error("not in direct"); },
+      recognizeFile: async () => [],
+      prepareDirectSession: mint ?? (async (): Promise<DirectSessionInfo> => ({
+        endpoint: AMIVOICE_URL, sCommand: "s LSB16K -a-general authorization=ONE-TIME",
+      })),
+    }), "direct");
+    const server = makeServer();
+    const el = mount(server.pair, { transport: "direct" }) as LossShell;
+    stubMic(el);
+    const errors = errorsOf(el);
+    return { upstream, ...server, el, errors, makeServer };
+  }
+
+  it("under a live in-page session: it is aborted, with one `channel-lost`; the next start() mints again", async () => {
+    const { upstream, pair, ctrl, el, errors, makeServer } = directElement();
+    await el.start();
+    expect(el.recognizing).toBe(true);
+    expect(upstream.live()).toBe(1);
+
+    pair.close();
+    ctrl.dispose();
+    await settle();
+
+    expect(el.recognizing).toBe(false);
+    expect(upstream.live()).toBe(0);
+    expect(el._dataPlaneLive).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "channel-lost" });
+
+    const second = makeServer();
+    h.client = second.pair.client;
+    await el.start();
+    expect(el.recognizing).toBe(true);
+    expect(upstream.live()).toBe(1);
+    expect(el.error).toBeNull();
+  });
+
+  it("during the mint: the start fails with one `channel-lost`; no session, no mic", async () => {
+    const { upstream, pair, ctrl, el, errors } = directElement(() => new Promise(() => {}));
+    const starting = el.start();
+    await settle();
+
+    pair.close();
+    ctrl.dispose();
+    await starting;
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({
+      code: "channel-lost", message: "the control channel closed before the server approved the session",
+    });
+    expect(el.recognizing).toBe(false);
+    expect(el.loading).toBe(false);
+    expect(upstream.opened()).toBe(0);
+    expect(el._startMic).not.toHaveBeenCalled();
+  });
+
+  it("while idle: nothing is reported", async () => {
+    const { pair, ctrl, el, errors } = directElement();
+    await settle();
+    pair.close();
+    ctrl.dispose();
+    expect(errors).toEqual([]);
+    expect(el._proxy).toBeNull();
+  });
+});
+
+describe("DirectBrowserProvider: the server opened no session", () => {
+  const sink = {
+    onSegmentStart() {}, onSegmentEnd() {}, onRecognitionStart() {}, onInterim() {}, onFinal() {}, onError() {}, onClose() {},
+  };
+
+  it.each([
+    ["null (the server Core is busy with an earlier start)", null],
+    ["an object with no endpoint", { sCommand: "s LSB16K -a-general authorization=T" }],
+    ["an empty sCommand", { endpoint: "wss://amivoice.test/v1/", sCommand: "" }],
+  ])("%s is a `cancelled` error, not \"Invalid URL\"; no socket is opened", async (_label, info) => {
+    const socketFactory = vi.fn();
+    const provider = new DirectBrowserProvider(async () => info as never, { socketFactory });
+    await expect(provider.openRealtimeSession({}, sink)).rejects.toMatchObject({
+      name: "AmiVoiceError", code: "cancelled", message: "the server opened no direct session: it is still busy with an earlier start",
+    });
+    expect(socketFactory).not.toHaveBeenCalled();
   });
 });

@@ -50,6 +50,7 @@
     av.addEventListener("ami-voice:error", (e) => {
       const d = e.detail;
       out("error").textContent = d ? String(d.message || d) : "";
+      out("error").dataset.code = d && d.code ? String(d.code) : "";
     });
 
     document.body.appendChild(av);

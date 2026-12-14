@@ -50,7 +50,7 @@ The server wires `@csbc-dev/ami-voice/server`'s `createAmiVoiceRelayServer` to y
 </script>
 ```
 
-`start()` can be called as soon as the element is in the DOM — there is no need to wait for the control channel to connect: the element arms the microphone for the session the server reports live in `start()`'s own reply ([SPEC.md §10.2](SPEC.md)). Inputs set before that — attributes like `engine` / `codec` above, or properties — are applied to the Core when the element connects, in every mode. In a real page, call `start()` from a user gesture (e.g. a click handler): browsers gate the microphone and audio processing behind one. Calling `start()` right after `stop()` / `abort()` / `reset()` without awaiting them (a "start over" button) is fine too: the element waits until the previous session has settled — for `stop()`, until its trailing final result has arrived — and then opens a new one.
+`start()` can be called as soon as the element is in the DOM — there is no need to wait for the control channel to connect: the element arms the microphone for the session the server reports live in `start()`'s own reply ([SPEC.md §10.2](SPEC.md)). Inputs set before that — attributes like `engine` / `codec` above, or properties — are applied to the Core when the element connects, in every mode. In a real page, call `start()` from a user gesture (e.g. a click handler): browsers gate the microphone and audio processing behind one. Calling `start()` right after `stop()` / `abort()` / `reset()` without awaiting them (a "start over" button) is fine too: the element waits until the previous session has settled — for `stop()`, until its trailing final result has arrived — and then opens a new one. Two things `start()` does insist on: the element must be in a document (on a detached element it is refused with an `error`), and the inputs you set must have been accepted — it waits for the server to acknowledge them, and does not start while one stands refused ([SPEC.md §7.2](SPEC.md)).
 
 Any framework adapter from the `@wc-bindable/*` family (React, Vue, Svelte, …) binds the same reactive state — see the [wc-bindable adapters](https://github.com/wc-bindable-protocol/wc-bindable-protocol#packages).
 
@@ -67,16 +67,63 @@ Any framework adapter from the `@wc-bindable/*` family (React, Vue, Svelte, …)
 | `level` | mic input level (for a meter) |
 | `loading` / `error` | request in flight / last error — a plain `{ name, message, code?, resultCode?, retryable? }` object; read the normalized code with `getErrorCode(error)` |
 
-**Inputs**: `engine`, `codec`, `profileId`, `profileWords`, `keepFillerToken`, `resultUpdatedInterval`, `segmenterProperties`, `noLog`.
+**Inputs**: `engine`, `codec`, `profileId`, `profileWords`, `keepFillerToken`, `resultUpdatedInterval`, `segmenterProperties`, `noLog`. (`resultUpdatedInterval` `0`, the default, leaves AmiVoice's own interval in force; it does not switch interim results off.)
 **Commands**: `start()`, `stop()` (graceful), `abort()` (immediate), `reset()`.
 
 > **Codec scope (v1):** the browser streams **`LSB16K`** (16 kHz PCM) only. Setting `codec` to a format the data plane can't encode (`8K` / `MULAW` / `ALAW`, telephony — not yet supported) is **rejected on `start()`** (an `unsupported-format` error) rather than silently downgraded. **Diarization:** set `segmenterProperties="useDiarizer=1"` to populate `speakers`.
 
 Full contract: [SPEC.md §7](SPEC.md).
 
+## Errors, limits and recovery
+
+Failures arrive on `error` (the `ami-voice:error` event); `start()` and `stop()` do not reject. `getErrorCode(el.error)` returns the normalized code:
+
+| Code | Meaning |
+|---|---|
+| `auth`, `unsupported-format`, `audio-too-large`, `client-timeout`, `server-busy`, `no-grammar`, `fatal` | AmiVoice refused the request or an utterance; its single-character result code is `error.resultCode` |
+| `timeout` | a time limit in recognition: AmiVoice's result codes `t` / `s` / `e`, or a limit AmiVoice reports during a session (below) |
+| `upstream` | the connection to AmiVoice failed or dropped, or a request to it ran past one of the package's own limits (below) |
+| `channel-lost` | the control or the audio channel between the browser and your server closed while a session was live |
+| `invalid-param` | AmiVoice refused a parameter, or the package refused an input value (below) |
+| `cancelled` | AmiVoice cancelled the recognition, or the package refused a call: `start()` on an element that is not in a document, `start()` while the server is still busy with another session, `recognizeFile()` on a busy Core |
+
+`error` stays until the next `start()` (or `recognizeFile()`) that is accepted, or until `reset()`. `stop()` and `abort()` do not clear it.
+
+**A failed utterance is not a result.** When AmiVoice reports an utterance as failed (an `A` event carrying a result code), nothing is appended to `transcript` / `segments` and `interim` is cleared. A rejection below the confidence threshold or with no speech detected (`o`) is silent; any other code is published to `error`. The session goes on either way.
+
+**AmiVoice's session limits.** AmiVoice ends a realtime session that receives no audio for 60 s, hears no speech for 600 s, or reaches 24 h. The session then ends with one `error` — `timeout` when AmiVoice names a time limit, `fatal` otherwise. The finalized text stays, and `start()` begins a new session. The upstream session is opened before the browser asks for the microphone, so a permission prompt left unanswered counts against the 60 s.
+
+**A lost channel.** There is no automatic reconnection.
+
+- *Audio channel (relay).* The server ends the session as `stop()` does, so the trailing final result is kept, and reports `channel-lost` unless the socket closed normally.
+- *Control channel.* The element stops the microphone, sets `recognizing` / `connected` / `loading` to `false`, empties `interim`, and reports `channel-lost` if a session or a `start()` was cut. The finalized text stays on display. The next `start()` opens a new connection. In relay mode that is a new server Core whose history starts empty: copy the text you want to keep before you restart.
+
+**One thing at a time.** A Core runs either a realtime session or a file job. `recognizeFile()` while it is busy is refused (`cancelled`, resolves `[]`) and `start()` during a file job resolves `null`; what is already running is untouched. `stop()` leaves a file job alone. `abort()` / `reset()` cancel it: a custom provider receives an `AbortSignal` as `recognizeFile(audio, options, { signal })`.
+
+**Input values are checked.** Each input is written into the `s` command sent to AmiVoice, where a space separates the parameters. The Core refuses a value that would not stay one parameter — whitespace, `=` or `"` in `engine` / `codec`; `"` or a control character in `profileId` / `profileWords` / `segmenterProperties` — and a value of the wrong type (`keepFillerToken = "false"`, a negative or fractional `resultUpdatedInterval`). The write fails with `invalid-param`, the message names the input and never the value, and the input keeps its previous value. Whether an engine or a profile exists is still AmiVoice's answer, and which ones a peer may use is still yours to enforce ([Security](#security)).
+
+**Time limits of the package.**
+
+| Wait | Default | Option |
+|---|---|---|
+| connect to AmiVoice + the `s` ack | 10 s | `AmiVoiceProvider` `connectTimeoutMs` |
+| the `e` ack of a graceful stop | 5 s | `AmiVoiceProvider` `stopTimeoutMs` |
+| relay: the audio socket's close, before `e` is sent | 1 s | `createAmiVoiceRelayServer` `audioDrainTimeoutMs` |
+| one-time APPKEY issuance; each poll of a file job | 20 s | `AmiVoiceProvider` `requestTimeoutMs` |
+| the upload of a file job | 300 s | `AmiVoiceProvider` `uploadTimeoutMs` |
+| a whole file job | 30 min | `AmiVoiceProvider` `pollTimeoutMs` |
+
+A control-channel call that gets no answer within 30 s (the `@wc-bindable/remote` default) counts as a lost control channel.
+
+Full contract: [SPEC.md §10, §17–§19](SPEC.md).
+
 ## How it works (and what it costs)
 
 Because the `@wc-bindable/remote` control wire is JSON-only, audio cannot ride it. The relay is **two channels**: a JSON control channel (state + commands) and a **separate binary WebSocket** for PCM frames, correlated by a session token. Audio therefore traverses your server, so **server cost scales with audio volume**, not just connection count.
+
+The result history is a second cost. A bindable property is a value, not a delta, so every finalized result sends the whole `segments` and `speakers` arrays over the control channel again: the bytes sent grow with the square of the number of results. Measured with 12-token utterances, 100 results cost about 9 MB in total, 200 about 35 MB and 300 about 78 MB. Nothing caps the history; for long recordings, take the finalized results out and call `reset()` between sessions ([SPEC.md §20](SPEC.md)).
+
+`stop()` in relay mode sends everything the microphone captured before it: the server waits for the audio socket to close (up to `audioDrainTimeoutMs`) before it tells AmiVoice the audio has ended. One audio socket is accepted per session.
 
 ### Control-channel values are strict JSON (`@wc-bindable/remote` ≥ 0.10)
 
@@ -99,7 +146,8 @@ Set `transport="direct"` to bypass the server for audio ([ADR 0006](docs/adr/000
 ```js
 // server: opt the helper into direct mode; pass the peer address so the mint
 // can IP-restrict the one-time key (falls back to a shorter expiry, no ipa,
-// when the address is unknown — e.g. behind a proxy).
+// when no address is passed). Behind a reverse proxy req.socket.remoteAddress
+// is the PROXY's address: pass the client address the proxy reports, or none.
 const direct = createAmiVoiceRelayServer({ transport: "direct" });
 wss.on("connection", (sock, req) =>
   direct.handleControlConnection(new WebSocketServerTransport(sock), { peerAddress: req.socket.remoteAddress }));
@@ -119,18 +167,18 @@ The recognition surface (`transcript` / `interim` / `start` / …) is **byte-ide
 - The **APPKEY stays on the server** (`AMIVOICE_APPKEY`); it is never an attribute, never in the bundle, never on the wire to the browser.
 - `createAmiVoiceRelayServer` is plumbing, **not** a security boundary. Put a deployment security profile in front of it ([SPEC.md §14](SPEC.md), [ADR 0002](docs/adr/0002-appkey-residency-and-remote-first.md)):
 
-  1. **Authenticate the peer before the shell** — auth the control WebSocket (cookie / bearer / mTLS) *before* `handleControlConnection`. `@wc-bindable/remote` carries no auth.
-  2. **Authorize per command/tenant** — engine/grammar/profile/quota policy lives server-side; the bindable `inputs` are client-writable.
+  1. **Authenticate the peer before the shell** — auth the control WebSocket (cookie / bearer / mTLS) *before* `handleControlConnection`. `@wc-bindable/remote` carries no auth. With a cookie, **check the handshake's `Origin` against an allow-list** on both WebSockets: browsers do not apply the same-origin policy to WebSocket handshakes, so another site's page can connect with the user's cookie.
+  2. **Authorize per command/tenant** — engine/grammar/profile/quota policy lives server-side; the bindable `inputs` are client-writable. The Core keeps each input to one `s` parameter, so comparing a value with an allow-list is enough; a wrapper around the provider (`createProvider`) sees the options of every session.
   3. **Bind audio to the authenticated session** — the audio token rides `Sec-WebSocket-Protocol` (never a query string); ensure the audio peer is the same principal as the control peer.
   4. **Rate-limit & bound resources** — cap message rate, `JsonValue` payload sizes, and concurrent sessions per principal.
-  5. **Direct mode** — pass `peerAddress` so the one-time key is `ipa`-restricted, and validate the mint request (Core authority is advisory in direct mode).
+  5. **Direct mode** — pass `peerAddress` so the one-time key is `ipa`-restricted, and validate the mint request (Core authority is advisory in direct mode). It must be the address the browser reaches AmiVoice from: behind a reverse proxy, `req.socket.remoteAddress` is the proxy's, so pass the client address your proxy reports, or none (the key is then minted without `ipa`, with the shorter expiry).
   6. **Observe** — wire the injectable `logger` (below) to your log pipeline; read `core.originalError` for the exception behind a published error.
 
 The runnable [examples/relayServer.mjs](examples/relayServer.mjs) marks each as an `authenticatePeer` / `authorize` seam.
 
 ### Structured logging
 
-`createAmiVoiceRelayServer({ logger })` takes an optional structured logger — connection open/close, rejected audio frames, and errors: those the Core publishes, those sent to the browser as a failed call (e.g. a direct-mode mint failure), and those the helper catches in its own socket callbacks instead of letting them crash the process (e.g. a custom provider's session whose `abort()` throws, or a custom control transport whose `dispose()` throws, when `dispose()` runs — both still run). Records never contain the APPKEY, the audio token, or wire payloads.
+`createAmiVoiceRelayServer({ logger })` takes an optional structured logger — connection open/close, audio sockets that were rejected or that closed under a live session, and errors: those the Core publishes, those sent to the browser as a failed call (e.g. a direct-mode mint failure), and those the helper catches in its own socket callbacks instead of letting them crash the process (e.g. a custom provider's session whose `abort()` throws, or a custom control transport whose `dispose()` throws, when `dispose()` runs — both still run). Records never contain the APPKEY, the audio token, or wire payloads.
 
 A logger that throws loses that record, nothing else: the helper catches the throw wherever it logs from (socket callbacks, the Core's event dispatch, `handleControlConnection` / `handleAudioConnection` / `dispose()`), and the session, the reply to the browser and the teardown go on.
 
@@ -140,7 +188,8 @@ Server internals stay on the server: the browser gets a failed call's `name` / `
 createAmiVoiceRelayServer({
   logger: (e) => console.log(JSON.stringify({ at: "ami-voice", ...e })),
   // e.g. { type: "control-open", transport: "relay", peerAddress }
-  //      { type: "audio-rejected", reason: "unknown-session" }
+  //      { type: "audio-rejected", reason: "unknown-session" }   // or "already-attached" / "session-ending"
+  //      { type: "audio-close", clean: false }                   // the audio socket closed under a live session
   //      { type: "error", code: "upstream", message }
   //      { type: "error", code: "auth", message, stack, cause }   // a failed call (stack / cause withheld from the browser)
 });
@@ -216,7 +265,9 @@ in a real Chromium (`channel: "chrome"`, launched with `--use-fake-device-for-me
 against the single-port harness `tests/browser/harnessServer.mjs` (HTTP pages + relay
 control/audio WS at `/` + direct mint WS at `/direct` + an in-process fake AmiVoice).
 It exercises the browser-only mic data plane (`getUserMedia` → `AudioWorklet` → PCM)
-that the Node suites can't, in both transports.
+that the Node suites can't, in both transports, and what the browser does when a
+channel or the capture fails under a live session (`channels.browser.spec.ts`; the
+harness cuts a socket on request, `GET /__fake/drop`).
 
 ## License
 

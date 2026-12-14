@@ -1,7 +1,7 @@
 import { AmiVoiceCore } from "./core/AmiVoiceCore.js";
 import { AmiVoiceProvider } from "./providers/AmiVoiceProvider.js";
 import type { IAmiVoiceProvider, AmiVoiceTransport, SerializedError } from "./types.js";
-import { getErrorCode, type AmiVoiceErrorCode } from "./errorCodes.js";
+import { AmiVoiceError, getErrorCode, type AmiVoiceErrorCode } from "./errorCodes.js";
 import { redactSecrets, registerKnownSecret } from "./redact.js";
 import { toSerializedError } from "./normaliseError.js";
 import { readProcessEnv } from "./processEnv.js";
@@ -20,7 +20,10 @@ import {
  *  - **relay** (default): on `start()` the Core mints an opaque session token;
  *    the integrator routes the browser's binary audio WebSocket to
  *    `handleAudioConnection(socket, token)`, which validates the token and pipes
- *    frames into `core.feedAudio`. Audio traverses the server.
+ *    frames into `core.feedAudio`. Audio traverses the server. The two channels
+ *    end together (SPEC §10): a session has ONE audio socket; when it closes the
+ *    session is flushed and ended, and when the session ends — or the control
+ *    connection is disposed — the helper closes the audio socket.
  *  - **direct** (opt-in): on `start()` the Core mints a short-lived, optionally
  *    IP-restricted one-time APPKEY + approved `s` command and returns them as the
  *    `invoke` result; the browser opens the AmiVoice WSS itself. Audio bypasses
@@ -62,7 +65,18 @@ export type AmiVoiceServerLogEvent =
   | { type: "control-open"; transport: AmiVoiceTransport; peerAddress?: string }
   | { type: "control-close"; transport: AmiVoiceTransport; peerAddress?: string }
   | { type: "audio-open" }
-  | { type: "audio-rejected"; reason: "unknown-session" }
+  /**
+   * The audio socket of a live session closed. `clean`: a normal close (code
+   * 1000 / 1005, or a socket that reports no code) — the end of the audio.
+   * Otherwise the session ends with a `channel-lost` error (SPEC §10).
+   */
+  | { type: "audio-close"; clean: boolean }
+  /**
+   * `unknown-session`: no live session for the token. `already-attached`: the
+   * session already has its audio socket. `session-ending`: a graceful stop is
+   * flushing the session.
+   */
+  | { type: "audio-rejected"; reason: "unknown-session" | "already-attached" | "session-ending" }
   | { type: "error"; code?: AmiVoiceErrorCode; message: string; stack?: string; cause?: string };
 
 /**
@@ -92,6 +106,13 @@ export interface AmiVoiceRelayServerOptions {
    * is caught and dropped: the record is lost, the session and the reply go on.
    */
   logger?: AmiVoiceServerLogger;
+  /**
+   * Relay: how long a graceful `stop` waits, in ms, for the session's audio
+   * socket to close before it sends `e` (SPEC §18). The helper closes the
+   * socket itself when the `stop` arrives, so this only bounds a peer that
+   * does not complete the close. Default 1000.
+   */
+  audioDrainTimeoutMs?: number;
 }
 
 /** Per-control-connection options (direct mode uses the peer address for `ipa`). */
@@ -113,11 +134,30 @@ export interface AmiVoiceControlSession {
   dispose(): void;
 }
 
-/** Minimal audio-socket shape — accepts both `ws` (`.on`) and browser (`.onmessage`). */
+/**
+ * Minimal audio-socket shape — accepts both `ws` (`.on`) and browser
+ * (`.onmessage` / `.onclose`). The helper listens for `message` and `close`:
+ * `ws` passes `(data, isBinary)` and `(code, reason)`; a browser-style socket
+ * an event with `data` / `code`.
+ */
 export interface AudioSocketLike {
-  on?(event: string, listener: (data: unknown) => void): void;
+  on?(event: string, listener: (...args: any[]) => void): void;
   onmessage?: ((event: { data: unknown }) => void) | null;
+  onclose?: ((event: { code?: number }) => void) | null;
   close(): void;
+}
+
+/** One control connection's relay state: its Core and the audio side of its session. */
+interface RelayConnection {
+  core: AmiVoiceCore;
+  /** The live session's token, or `null` between sessions. */
+  token: string | null;
+  /** The session's audio socket while it is attached and open. */
+  audio: AudioSocketLike | null;
+  /** Set while a graceful stop waits for `audio` to close; called when it does. */
+  onAudioClosed: (() => void) | null;
+  /** A graceful stop has begun: the session takes no new audio socket. */
+  draining: boolean;
 }
 
 export interface AmiVoiceRelayServer {
@@ -140,7 +180,7 @@ function toUint8(data: unknown): Uint8Array | null {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return null; // ignore text frames on the audio channel
+  return null; // a text frame as a browser-style socket delivers it (a string)
 }
 
 /**
@@ -228,7 +268,8 @@ function withoutThrowInternals(
 export function createAmiVoiceRelayServer(
   options: AmiVoiceRelayServerOptions = {},
 ): AmiVoiceRelayServer {
-  const sessions = new Map<string, AmiVoiceCore>();
+  const sessions = new Map<string, RelayConnection>();
+  const audioDrainTimeoutMs = options.audioDrainTimeoutMs ?? 1000;
   const createProvider = options.createProvider ?? (() => new AmiVoiceProvider());
   const transportMode: AmiVoiceTransport = options.transport ?? "relay";
   const epi = options.epi ?? 30;
@@ -270,13 +311,75 @@ export function createAmiVoiceRelayServer(
     } catch { /* nothing more to do */ }
   };
 
+  // Detach and close a connection's audio socket: its session is over (SPEC
+  // §10: the paired channel goes with the session). Detached FIRST, so the
+  // close it causes — and any frame still arriving — is not taken for the next
+  // session's. A stale socket used to stay usable after `stop()`; `start()`
+  // and feed the NEW session, because it was bound to the Core, not the token.
+  const closeAudio = (conn: RelayConnection): void => {
+    const socket = conn.audio;
+    conn.audio = null;
+    const waiter = conn.onAudioClosed;
+    conn.onAudioClosed = null;
+    if (socket) {
+      try {
+        socket.close();
+      } catch (err) {
+        logThrown(err);
+      }
+    }
+    waiter?.();
+  };
+  // End a connection's session on the helper's side: the token is no longer
+  // routable and the audio socket is closed.
+  const releaseSession = (conn: RelayConnection): void => {
+    if (conn.token) sessions.delete(conn.token);
+    conn.token = null;
+    closeAudio(conn);
+  };
+  // `AmiVoiceCore.stop()` awaits this before the `e` flush (SPEC §18). Audio
+  // and the `stop` command travel on different sockets, so frames sent before
+  // the stop can still be on their way: wait until the audio socket has closed
+  // — everything before its close has then been fed — or the bound passes. The
+  // helper closes the socket itself, for a client that leaves it open. Never
+  // rejects.
+  const audioDrained = (conn: RelayConnection): Promise<void> => {
+    conn.draining = true;
+    const socket = conn.audio;
+    if (!socket) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      // The bound passed with the socket still open: it is detached, so that
+      // nothing it delivers later is fed after the `e`.
+      const timer = setTimeout(() => {
+        if (conn.audio === socket) conn.audio = null;
+        finish();
+      }, audioDrainTimeoutMs);
+      const earlier = conn.onAudioClosed; // a second stop() joins the first wait
+      conn.onAudioClosed = () => { earlier?.(); finish(); };
+      try {
+        socket.close();
+      } catch (err) {
+        logThrown(err);
+        finish();
+      }
+    });
+  };
+
   return {
     handleControlConnection(
       transport: ServerTransport,
       connOptions: AmiVoiceControlConnectionOptions = {},
     ): AmiVoiceControlSession {
-      let token: string | null = null;
       let core: AmiVoiceCore;
+      // Relay state of this connection; `conn.core` is set right below.
+      const conn = { token: null, audio: null, onAudioClosed: null, draining: false } as unknown as RelayConnection;
       if (transportMode === "direct") {
         // Direct (docs/adr/0006): no audio channel / session token. The Core mints
         // a one-time APPKEY bound to the peer IP where known; degrade to a shorter
@@ -289,13 +392,16 @@ export function createAmiVoiceRelayServer(
       } else {
         core = new AmiVoiceCore(createProvider(), undefined, {
           mintSessionId: () => {
-            if (token) sessions.delete(token); // a re-`start()` re-mints
-            token = crypto.randomUUID();
-            sessions.set(token, core);
-            return token;
+            releaseSession(conn); // a re-`start()` re-mints
+            conn.draining = false;
+            conn.token = crypto.randomUUID();
+            sessions.set(conn.token, conn);
+            return conn.token;
           },
+          audioDrained: () => audioDrained(conn),
         });
       }
+      conn.core = core;
       // The browser gets every `throw` without its server stack; the log keeps it
       // (redacted — an echoed `authorization=<APPKEY>` can sit in a stack's first
       // line). Logging must never stop the reply from being sent: neither the
@@ -339,8 +445,9 @@ export function createAmiVoiceRelayServer(
       // upstream drop the Core surfaces as `recognizing=false`), so `sessions`
       // does not keep a stale `token → core` entry routable to a no-op Core until
       // the control connection closes. A re-`start()` re-mints a fresh token.
+      // The session's audio socket is closed with it (SPEC §10).
       const onRecognizingChanged = (e: Event): void => {
-        if ((e as CustomEvent).detail === false && token) { sessions.delete(token); token = null; }
+        if ((e as CustomEvent).detail === false) releaseSession(conn);
       };
       if (transportMode !== "direct") core.addEventListener("ami-voice:recognizing-changed", onRecognizingChanged);
       log({ type: "control-open", transport: transportMode, peerAddress: connOptions.peerAddress });
@@ -348,7 +455,7 @@ export function createAmiVoiceRelayServer(
         core,
         shell,
         dispose: () => {
-          if (token) sessions.delete(token);
+          releaseSession(conn);
           core.removeEventListener("ami-voice:error", onCoreError);
           core.removeEventListener("ami-voice:recognizing-changed", onRecognizingChanged);
           // `dispose()` runs from the control socket's `close` listener (the
@@ -377,12 +484,24 @@ export function createAmiVoiceRelayServer(
     },
 
     handleAudioConnection(socket: AudioSocketLike, token: string): boolean {
-      const core = sessions.get(token);
-      if (!core) {
-        log({ type: "audio-rejected", reason: "unknown-session" });
-        socket.close();
+      const conn = sessions.get(token);
+      // A session has one audio socket. A second one on the same token used to
+      // attach as well, and both streams were mixed into the session.
+      const refusal = !conn ? "unknown-session" as const
+        : conn.audio ? "already-attached" as const
+        : conn.draining ? "session-ending" as const
+        : null;
+      if (!conn || refusal) {
+        log({ type: "audio-rejected", reason: refusal ?? "unknown-session" });
+        try {
+          socket.close();
+        } catch (err) {
+          logThrown(err);
+        }
         return false;
       }
+      const core = conn.core;
+      conn.audio = socket;
       // Last line of defence: this listener runs from the audio socket's
       // dispatch (`ws`), where a throw is the server process's uncaught
       // exception (Node exits). `core.feedAudio` never throws — a session's
@@ -390,18 +509,49 @@ export function createAmiVoiceRelayServer(
       // here is unexpected, and is NOT published (no second `error`): it is
       // logged once per audio connection, redacted, and the frame is dropped.
       let reported = false;
-      const onData = (data: unknown): void => {
+      const onData = (data: unknown, isBinary?: unknown): void => {
+        // Detached: its session is over, and a newer one may be live.
+        if (conn.audio !== socket) return;
+        // The channel carries audio bytes only. `ws` hands a TEXT frame over as
+        // a Buffer too (with `isBinary === false`), so it used to be relayed
+        // upstream as if it were audio. An empty frame carries no audio.
+        if (isBinary === false) return;
         try {
           const bytes = toUint8(data);
-          if (bytes) core.feedAudio(bytes);
+          if (bytes && bytes.byteLength > 0) core.feedAudio(bytes);
         } catch (err) {
           if (reported) return;
           reported = true;
           logThrown(err);
         }
       };
-      if (typeof socket.on === "function") socket.on("message", onData);
-      else socket.onmessage = (event) => onData(event.data);
+      // The audio socket closed while its session was live (SPEC §10). No more
+      // audio will arrive: a graceful stop that is waiting for it goes on;
+      // otherwise the session is flushed and ended (`endAudio`) — with a
+      // `channel-lost` error unless the close was a normal one. The session
+      // used to stay `recognizing` with its upstream open until AmiVoice's own
+      // 60 s without data. Runs from the socket's dispatch: never throws.
+      const onClose = (code?: unknown): void => {
+        if (conn.audio !== socket) return; // closed by the helper: its session ended first
+        conn.audio = null;
+        const clean = typeof code !== "number" || code === 1000 || code === 1005;
+        log({ type: "audio-close", clean });
+        const waiter = conn.onAudioClosed;
+        conn.onAudioClosed = null;
+        try {
+          if (waiter) waiter();
+          else core.endAudio(clean ? undefined : new AmiVoiceError("", "the audio channel closed unexpectedly", "channel-lost"));
+        } catch (err) {
+          logThrown(err);
+        }
+      };
+      if (typeof socket.on === "function") {
+        socket.on("message", onData);
+        socket.on("close", onClose);
+      } else {
+        socket.onmessage = (event) => onData(event.data);
+        socket.onclose = (event) => onClose(event?.code);
+      }
       log({ type: "audio-open" });
       return true;
     },

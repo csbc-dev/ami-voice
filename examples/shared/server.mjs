@@ -216,6 +216,9 @@ const server = createServer(async (req, res) => {
 // handlers, and authorizes what it may do. This demo accepts everyone so it runs
 // offline. Replace the bodies — the call sites are already wired.
 function authenticatePeer(req) {
+  // With a cookie, ALSO compare req.headers.origin with an allow-list, for the
+  // control and the audio socket: browsers do not apply the same-origin policy
+  // to WebSocket handshakes (SPEC §14, checklist 1).
   return { id: "demo-anon", remoteAddress: req.socket.remoteAddress };
 }
 function authorize(_principal /*, engine, profileId, … */) {

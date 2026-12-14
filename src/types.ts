@@ -195,6 +195,16 @@ export interface DirectMintOptions {
   epi?: number;
 }
 
+/** What the Core hands a provider's `recognizeFile` besides the audio and the options. */
+export interface RecognizeFileContext {
+  /**
+   * Aborted when the Core's `abort()` / `reset()` cancels the job (SPEC §19).
+   * A provider SHOULD stop its request and its polling and reject; one that
+   * ignores it keeps `loading` true until it settles, and its result is dropped.
+   */
+  signal?: AbortSignal;
+}
+
 /** A live realtime session the Core feeds audio into. */
 export interface IRealtimeSession {
   /** Push one already-framed audio chunk (PCM/companded bytes) to AmiVoice. */
@@ -220,6 +230,7 @@ export interface IAmiVoiceProvider {
   recognizeFile(
     audio: Blob | Uint8Array,
     options: RecognitionOptions,
+    context?: RecognizeFileContext,
   ): Promise<RecognitionSegment[]>;
   /**
    * Direct mode (docs/adr/0006, opt-in): mint a one-time APPKEY and build the

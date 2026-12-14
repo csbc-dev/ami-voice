@@ -23,7 +23,7 @@ export {
   browserRealtimeSocketFactory,
 } from "./components/realtimeSocket.js";
 export type { OpenDirectSessionOptions } from "./components/realtimeSocket.js";
-export { floatTo16BitPCM, downsampleTo16k } from "./audio/pcmEncoder.js";
+export { floatTo16BitPCM, downsampleTo16k, createDownsampler } from "./audio/pcmEncoder.js";
 export { AmiVoiceError, mapResultCode, isClientError, getErrorCode } from "./errorCodes.js";
 export type { AmiVoiceErrorCode } from "./errorCodes.js";
 export { shouldSendFrame, createRateLimiter, DEFAULT_MAX_AUDIO_BUFFER } from "./audio/flowControl.js";
@@ -33,7 +33,7 @@ export { toSpeakerSegment, speakerLabelOf } from "./speakerView.js";
 export type {
   IConfig, ITagNames, IRemoteConfig,
   IWritableConfig, IWritableTagNames, IWritableRemoteConfig,
-  IAmiVoiceProvider, IRealtimeSession, RealtimeSessionHandlers,
+  IAmiVoiceProvider, IRealtimeSession, RealtimeSessionHandlers, RecognizeFileContext,
   RecognitionOptions, RecognitionSegment, RecognitionToken, InterimResult, SpeakerSegment,
   AmiVoiceCodec, AmiVoiceEngine, AmiVoiceTransport, DirectSessionInfo, DirectMintOptions,
   SerializedError, WcsAmiVoiceAnyError,

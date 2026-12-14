@@ -65,6 +65,10 @@ const relay = createAmiVoiceRelayServer({
 // Replace the body — the call sites are already wired.
 function authenticatePeer(req) {
   // e.g. verify req.headers.cookie / a bearer token / a signed query nonce.
+  // With a cookie, ALSO compare req.headers.origin with an allow-list, for the
+  // control and the audio socket: browsers do not apply the same-origin policy
+  // to WebSocket handshakes, so another site's page can connect with the
+  // user's cookie (SPEC §14, checklist 1).
   return { id: "demo-anon", remoteAddress: req.socket.remoteAddress };
 }
 function authorize(_principal /*, engine, profileId, … */) {

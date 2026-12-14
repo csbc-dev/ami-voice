@@ -56,6 +56,19 @@ export interface RealtimeSocket {
   onerror: ((err: unknown) => void) | null;
 }
 
+/**
+ * The error for an AmiVoice error RESPONSE (`s <text>` / `p <text>` /
+ * `e <text>`). A response carries free text and no result code, so the code is
+ * the caller's default (`fallbackResultCode`), except for the time limits:
+ * AmiVoice documents their texts (`timeout occurred`, `session timeout
+ * occurred`, `timeout occurred while recognizing audio data from client`), and
+ * they are published as `timeout` (SPEC §10.3). The raw text is the message.
+ */
+function responseError(message: string | undefined, fallbackResultCode: string): AmiVoiceError {
+  if (message !== undefined && /timeout occurred/i.test(message)) return new AmiVoiceError("", message, "timeout");
+  return new AmiVoiceError(fallbackResultCode, message);
+}
+
 /** Default connect/`s`-ack deadline (ms). A stalled upstream must not hang start(). */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 
@@ -124,7 +137,8 @@ export function runRealtimeSession(
   // the loop makes is quiet.
   const closeQuietly = (): void => { try { socket.close(); } catch { /* already settling */ } };
 
-  // A `p` frame whose send threw: the session cannot go on. `feedAudio` runs
+  // The session cannot go on: a `p` frame whose send threw, or an AmiVoice
+  // error response (see the `ack` case below). For the send: `feedAudio` runs
   // from the relay audio channel's message listener (the server's `ws`
   // dispatch) and from the mic's frame callback (local / direct), so a throw
   // left there reached the platform's uncaught-exception reporting — in relay
@@ -240,7 +254,7 @@ export function runRealtimeSession(
             // (unlike onerror), so close it here — mirroring the connect-timeout
             // branch — rather than orphan a live upstream WSS per rejected start.
             settled = true;
-            reject(new AmiVoiceError("", ev.message ?? "AmiVoice rejected the start command"));
+            reject(responseError(ev.message ?? "AmiVoice rejected the start command", ""));
             closeQuietly();
           }
         }
@@ -253,17 +267,48 @@ export function runRealtimeSession(
         case "E": handlers.onSegmentEnd(ev.ms); break;
         case "C": handlers.onRecognitionStart(); break;
         case "U": handlers.onInterim(ev.result); break;
-        case "A": handlers.onFinal(ev.result); break;
+        case "A":
+          // An `A` with a result code is a FAILED utterance: its `text` is empty
+          // (AmiVoice: failure = `code` not empty, `text` empty). It is not a
+          // finalized segment — appended, it would add an empty entry to
+          // `segments` / `speakers` and overwrite `confidence` with 0. The
+          // utterance is over either way, so the interim hypothesis is cleared.
+          // `o` is not reported as an error: AmiVoice also returns it when no
+          // utterance could be detected at all, so it follows every stretch of
+          // noise. Every other code is published; the session goes on (SPEC §8,
+          // §17).
+          if (ev.code) {
+            handlers.onInterim({ text: "", tokens: [] });
+            if (ev.code !== "o") handlers.onError(new AmiVoiceError(ev.code, ev.message || undefined));
+          } else {
+            handlers.onFinal(ev.result);
+          }
+          break;
         case "ack":
-          if (ev.command === "e") {
-            // A non-ok `e` ack means AmiVoice failed to finalize the stream at
-            // flush time — surface the error, but still settle the graceful stop
-            // (the flush is over). SPEC §18's "never error" rule is scoped to the
-            // lost-ack TIMEOUT fallback, not an explicit error ack.
-            if (!ev.ok) handlers.onError(new AmiVoiceError("?", ev.message));
-            onEAck?.();
-          } else if (!ev.ok) {
-            handlers.onError(new AmiVoiceError("?", ev.message));
+          if (ev.ok) {
+            if (ev.command === "e") onEAck?.();
+            break;
+          }
+          if (ev.command === "e" && onEAck) {
+            // A non-ok `e` ack to OUR `e` means AmiVoice failed to finalize the
+            // stream at flush time — surface the error, but still settle the
+            // graceful stop (the flush is over). SPEC §18's "never error" rule
+            // is scoped to the lost-ack TIMEOUT fallback, not an explicit error
+            // ack.
+            handlers.onError(responseError(ev.message, "?"));
+            onEAck();
+          } else {
+            // Any other error response ends the session, once: `p <error>`
+            // (AmiVoice sends no `p` on success), or an `e <error>` nobody asked
+            // for — how AmiVoice reports its time limits (`e timeout occurred`
+            // after 60 s without data, `p can't feed audio data to recognizer
+            // server` after 600 s without speech, `… session timeout occurred`
+            // after 24 h). After an error response the protocol is back before
+            // `s`, so nothing more can be recognized on this socket. Left
+            // running, every later frame drew the same response — one `error`
+            // and one log record each, hundreds a second — and the close that
+            // followed replaced the cause with "connection lost" (SPEC §10.3).
+            failSession(responseError(ev.message, "?"));
           }
           break;
         case "G": // opaque server info (implementation-notes D4) — ignored for v1

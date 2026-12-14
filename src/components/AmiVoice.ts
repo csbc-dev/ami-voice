@@ -10,6 +10,7 @@ import {
   createRemoteCoreProxy,
   WebSocketClientTransport,
   type RemoteCoreProxy,
+  type ClientTransport,
 } from "@wc-bindable/remote";
 import { bind } from "@wc-bindable/core";
 import { MicCapture } from "./micCapture.js";
@@ -18,6 +19,33 @@ import { DirectBrowserProvider } from "./realtimeSocket.js";
 import { shouldSendFrame, createRateLimiter, DEFAULT_MAX_AUDIO_BUFFER } from "../audio/flowControl.js";
 import { canEncodeCodec, SHELL_SUPPORTED_CODECS, DEFAULT_CODEC } from "../audio/pcmEncoder.js";
 import { AmiVoiceError } from "../errorCodes.js";
+
+/**
+ * `@wc-bindable/remote` rejection codes that mean the CONTROL CHANNEL failed —
+ * not that the Core refused one call: the transport closed, the producer never
+ * answered the `sync` request or a call (30 s each by default), or it broke
+ * the wire protocol. After any of them the proxy cannot be trusted with a live
+ * session, so the Shell drops the connection and the next `start()` opens a
+ * new one (SPEC §10.4). Per-call problems (`WC_BINDABLE_INVALID_JSON_VALUE`,
+ * a remote `throw`, …) leave the channel in use.
+ */
+const CHANNEL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "WC_BINDABLE_TERMINAL_FAILURE",
+  "WC_BINDABLE_SYNC_TIMEOUT",
+  "WC_BINDABLE_PROTOCOL_ERROR",
+  "WC_BINDABLE_TIMEOUT",
+]);
+
+function isChannelFailure(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && CHANNEL_FAILURE_CODES.has(code);
+}
+
+/** Listen on a socket: `addEventListener` where there is one, else the `on…` property. */
+function listen(ws: WebSocket, type: "close" | "error", handler: () => void): void {
+  if (typeof ws.addEventListener === "function") ws.addEventListener(type, handler);
+  else (ws as unknown as Record<string, unknown>)[`on${type}`] = handler;
+}
 
 /**
  * `<ami-voice>` — declarative speech-recognition element.
@@ -62,6 +90,32 @@ export class AmiVoice extends HTMLElement {
   private _mic: MicCapture | null = null;
   private _values: Record<string, unknown> = {};
   private _inputCache: Record<string, unknown> = {};
+  /** True between `connectedCallback` and `disconnectedCallback` (SPEC §10.2). */
+  private _isConnected = false;
+  /**
+   * True while the `error` on display is one this Shell raised itself (codec
+   * rejection, mic failure, a failed control call, a lost channel). In relay
+   * mode a `null` from the server Core then does not replace it: the initial
+   * `sync` snapshot carries `error: null`, and used to wipe an error raised
+   * before it landed. `start()` and `reset()` drop the flag, so the `null`
+   * the Core publishes for them clears it (SPEC §17).
+   */
+  private _shellError = false;
+  /**
+   * Input writes the server has not acknowledged yet, by input (the latest
+   * write of each). `start()` waits for them: an input MUST be applied before
+   * a start that depends on it (SPEC §7.2). Entries never reject.
+   */
+  private readonly _inputWrites = new Map<string, Promise<void>>();
+  /**
+   * Inputs whose latest write the Core REFUSED (`invalid-param`, a non-JSON
+   * value), with the refusal. The Core kept its previous value, so a session
+   * started now would silently use that instead — `start()` refuses until the
+   * input is written again (SPEC §7.2).
+   */
+  private readonly _inputFailures = new Map<string, WcsAmiVoiceAnyError>();
+  /** Direct: the mint (`invoke("start")` on the control channel) is in flight. */
+  private _minting = false;
   private _level = 0;
   private _mode: "local" | "remote" = "remote";
   /**
@@ -144,6 +198,7 @@ export class AmiVoice extends HTMLElement {
 
   // ── lifecycle ────────────────────────────────────────────────────────────────
   connectedCallback(): void {
+    this._isConnected = true;
     this._resolveMode();
     this._ensureConnected();
     // When recognition stops for ANY reason — a deliberate stop()/abort() or an
@@ -157,6 +212,7 @@ export class AmiVoice extends HTMLElement {
   }
 
   disconnectedCallback(): void {
+    this._isConnected = false;
     this._teardown();
   }
 
@@ -233,6 +289,7 @@ export class AmiVoice extends HTMLElement {
     // not protect the Shell's data plane.
     if (this._dataPlaneLive) return;
     let generation: number | null = null;
+    let proxy: RemoteCoreProxy | null = null;
     try {
       // The Shell physically encodes the audio, so it MUST refuse a codec it
       // cannot produce rather than silently stream LSB16K under another label
@@ -245,12 +302,27 @@ export class AmiVoice extends HTMLElement {
         )));
         return;
       }
+      // Only a connected element starts (SPEC §10.2). Its teardown runs from
+      // `disconnectedCallback`, and the listener that stops the mic when the
+      // session ends is added on connect: a never-connected element recorded,
+      // but kept its mic and audio channel after an upstream drop.
+      if (!this._isConnected) {
+        this._setError(normaliseError(
+          new AmiVoiceError("c", "start() ignored: the element is not connected to a document"),
+        ));
+        return;
+      }
       // Claim the data plane synchronously (before any await) so a concurrent
       // second start() hits the re-entrancy guard above. The catch's
       // `_rollbackStart()` clears it on failure.
       this._dataPlaneLive = true;
       generation = ++this._startGeneration;
+      // This start supersedes an error the Shell raised earlier: the Core
+      // publishes `error = null` when it accepts the start, and that now clears
+      // it (SPEC §17).
+      this._shellError = false;
       this._ensureConnected();
+      proxy = this._proxy;
       let session: unknown;
       this._pendingStart = generation;
       try {
@@ -265,9 +337,26 @@ export class AmiVoice extends HTMLElement {
           // sent, so there is nothing to tear down.
           if (generation !== this._startGeneration) return;
         }
+        // Inputs first (SPEC §7.2): wait for the writes still unacknowledged,
+        // and refuse when the Core rejected one. It kept its previous value, so
+        // the session would run on that — `noLog = "true"` (a string) refused,
+        // then recorded WITH logging — while the Core's `start` cleared the
+        // rejection from `error`.
+        if (this._inputWrites.size > 0) {
+          await Promise.all(this._inputWrites.values());
+          if (generation !== this._startGeneration) return;
+        }
+        const refused = this._inputFailures.entries().next().value as [string, WcsAmiVoiceAnyError] | undefined;
+        if (refused) {
+          this._stopDataPlane();
+          this._setError(normaliseError(new AmiVoiceError(
+            "^", `start() refused: the input "${refused[0]}" was not applied (${refused[1]?.message ?? "rejected"})`,
+          )));
+          return;
+        }
         session = this._core
           ? await this._track(this._core.start())
-          : await this._track(this._proxy!.invoke("start"));
+          : await this._track(proxy!.invoke("start"));
       } finally {
         if (this._pendingStart === generation) this._pendingStart = null;
       }
@@ -298,6 +387,13 @@ export class AmiVoice extends HTMLElement {
       // rolling back now would hit the NEWER start's session. Its failure (e.g.
       // the proxy's DISPOSED rejection after a disconnect) is not surfaced.
       if (generation !== null && generation !== this._startGeneration) return;
+      // The control channel failed the call (closed, no answer in time): the
+      // connection is dropped, which ends whatever the server opened, and the
+      // next start() connects anew (SPEC §10.4).
+      if (!this._core && proxy && isChannelFailure(err)) {
+        this._controlLost(proxy);
+        return;
+      }
       // A failure AFTER the upstream session opened — typically a getUserMedia
       // denial or an audio-channel open error — must not strand the session as
       // `recognizing=true` with no audio flowing. Roll the data plane and the
@@ -379,18 +475,33 @@ export class AmiVoice extends HTMLElement {
       if (this._core) await this._track(this._core.stop());
       else if (proxy) await this._track(proxy.invoke("stop"));
     } catch (err) {
-      // The element disconnected meanwhile: its teardown already aborted the
-      // session (SPEC §18), so the disposed proxy's rejection is moot — as for a
-      // start cancelled by the disconnect (SPEC §10.2).
-      if (proxy && proxy !== this._proxy) return;
-      this._setError(normaliseError(err));
+      this._callFailed(proxy, err);
     }
   }
 
   abort(): void {
     this._stopDataPlane();
     if (this._core) this._core.abort();
-    else void this._proxy?.invoke("abort").catch((e) => this._setError(normaliseError(e)));
+    else {
+      const proxy = this._proxy;
+      void proxy?.invoke("abort").catch((e) => this._callFailed(proxy, e));
+    }
+  }
+
+  /**
+   * A control call of this Shell rejected.
+   *  - Its connection is already gone (the element disconnected, or the channel
+   *    was lost and handled): moot — the teardown ended the session (SPEC §18).
+   *  - The channel itself failed: drop it and end the session (SPEC §10.4).
+   *  - Otherwise the Core refused the call: that is the error.
+   */
+  private _callFailed(proxy: RemoteCoreProxy | null, err: unknown): void {
+    if (proxy && proxy !== this._proxy) return;
+    if (proxy && isChannelFailure(err)) {
+      this._controlLost(proxy);
+      return;
+    }
+    this._setError(normaliseError(err));
   }
 
   reset(): void {
@@ -400,8 +511,96 @@ export class AmiVoice extends HTMLElement {
     // separate abort (the relay path would otherwise send abort + reset for a
     // single user action).
     this._stopDataPlane();
+    // reset() clears `error`, the Shell's own included: the Core publishes
+    // `error = null` for it, which now applies (SPEC §17).
+    this._shellError = false;
     if (this._core) this._core.reset();
-    else void this._proxy?.invoke("reset").catch((e) => this._setError(normaliseError(e)));
+    else if (this._proxy) {
+      const proxy = this._proxy;
+      void proxy.invoke("reset").catch((e) => this._callFailed(proxy, e));
+    } else {
+      // Relay with no control channel (not connected yet, or lost): there is
+      // no Core to ask, so the element clears what it still shows.
+      this._clearBound({ transcript: "", interim: "", segments: [], speakers: [], confidence: 0 });
+      if (this._values.error != null) this._setError(null);
+    }
+  }
+
+  /** Relay: set bound values locally, emitting only those that change. */
+  private _clearBound(idle: Record<string, unknown>): void {
+    for (const [name, value] of Object.entries(idle)) {
+      const current = this._values[name];
+      if (current === undefined || current === value) continue;
+      if (Array.isArray(value) && Array.isArray(current) && current.length === 0) continue;
+      this._values[name] = value;
+      this._emit(name, value);
+    }
+  }
+
+  /**
+   * The control channel is gone: it closed, or it failed a call at the
+   * transport level (SPEC §10.4). The Shell cannot learn anything more from
+   * this connection — the server has disposed the Core and its session — so it
+   * ends its own side at once: the mic and the audio channel stop, and
+   *  - relay: the bound `recognizing` / `connected` / `loading` (which the
+   *    server can no longer update) go `false` and `interim` empties; the
+   *    finalized `transcript` / `segments` stay on display;
+   *  - direct: the in-page session is aborted — the control channel is the
+   *    server's only hold on it (the AmiVoice socket itself can live 24 h).
+   * A session (or a start) that was cut publishes `channel-lost`; an idle
+   * element just reconnects. The connection is dropped either way, so the next
+   * `start()` opens a new one — no auto-reconnect (as in §10.1). It used to
+   * stay `recognizing` with the mic running, and every later `start()` failed
+   * until the element was re-inserted.
+   */
+  private _controlLost(proxy: RemoteCoreProxy): void {
+    if (proxy !== this._proxy) return;
+    const core = this._core;
+    const minting = this._minting;
+    const cut = core ? (core.recognizing || core.loading) : (this._dataPlaneLive || this.recognizing || this.loading);
+    this._dropControl();
+    this._stopDataPlane();
+    if (core) {
+      // A mint in flight fails with the channel, and the in-page Core publishes
+      // that failure itself (`_connectDirect`): one failure, one error.
+      if (minting) return;
+      if (cut) core.abort();
+    } else {
+      this._clearBound({ recognizing: false, connected: false, loading: false, interim: "" });
+    }
+    if (cut) {
+      this._setError(normaliseError(
+        new AmiVoiceError("", "the control channel closed; the recognition session has ended", "channel-lost"),
+      ));
+    }
+  }
+
+  /**
+   * The Shell's data plane failed under a live session — the audio channel
+   * closed or errored (relay), or the mic stopped delivering. No more audio
+   * can reach the session, so it is ended like a `stop()`: capture stops, the
+   * session is flushed, the trailing final result is kept.
+   *
+   * `deferToCore`: the server may have seen the same failure and published it
+   * (an audio channel that closed uncleanly → `channel-lost`). The control
+   * channel is ordered, so at the stop's reply the bound `error` is the
+   * server's last word: the Shell reports only if nothing was published — a
+   * failure is never reported twice.
+   */
+  private _dataPlaneFailed(err: unknown, deferToCore: boolean): void {
+    if (!this._dataPlaneLive) return;
+    this._stopDataPlane();
+    if (!deferToCore) this._setError(normaliseError(err));
+    const proxy = this._proxy;
+    const ended: Promise<unknown> = this._core ? this._track(this._core.stop())
+      : proxy ? this._track(proxy.invoke("stop"))
+      : Promise.resolve();
+    void ended.then(
+      () => {
+        if (deferToCore && proxy === this._proxy && this.error == null) this._setError(normaliseError(err));
+      },
+      (e) => this._callFailed(proxy, e),
+    );
   }
 
   // ── internals ────────────────────────────────────────────────────────────────
@@ -411,6 +610,7 @@ export class AmiVoice extends HTMLElement {
   }
 
   private _setError(err: WcsAmiVoiceAnyError): void {
+    this._shellError = err != null;
     this._values.error = err;
     this._emit("error", err);
   }
@@ -429,15 +629,58 @@ export class AmiVoice extends HTMLElement {
     const wire = unset ? null : value;
     if (unset) delete this._inputCache[name];
     else this._inputCache[name] = wire;
-    // Forward to the server (relay + direct: the server builds the approved `s`)
-    // and to the in-page Core (local + direct: keeps it consistent). Direct does
-    // both; relay only the proxy; local only the Core.
-    if (this._proxy) {
-      void this._proxy.setWithAck(name, wire).catch((e) => this._setError(normaliseError(e)));
+    // A new write supersedes an earlier refusal of this input.
+    this._inputFailures.delete(name);
+    // Forward to the in-page Core (local + direct: keeps it consistent) and to
+    // the server (relay + direct: the server builds the approved `s`). Direct
+    // does both; relay only the proxy; local only the Core. The Core checks the
+    // value (SPEC §7.2); one it refuses is not sent on.
+    if (this._core && !this._applyInput(this._core, name, wire)) return;
+    if (this._proxy) this._sendInput(this._proxy, name, wire);
+  }
+
+  /**
+   * Assign one input to an in-page Core. The Core refuses a value it cannot
+   * use by throwing (SPEC §7.2): that is published to `error` like the server
+   * Core's `setWithAck` rejection, and remembered so `start()` refuses.
+   */
+  private _applyInput(core: AmiVoiceCore, name: string, value: unknown): boolean {
+    try {
+      (core as unknown as Record<string, unknown>)[name] = value;
+      return true;
+    } catch (e) {
+      const err = normaliseError(e);
+      this._inputFailures.set(name, err);
+      this._setError(err);
+      return false;
     }
-    if (this._core) {
-      (this._core as unknown as Record<string, unknown>)[name] = wire;
-    }
+  }
+
+  /**
+   * Send one input to the server Core and track its acknowledgement:
+   * `start()` waits for it, and refuses when the Core rejected it (SPEC §7.2).
+   */
+  private _sendInput(proxy: RemoteCoreProxy, name: string, value: unknown): void {
+    const settled = (): boolean => {
+      const latest = this._inputWrites.get(name) === write;
+      if (latest) this._inputWrites.delete(name);
+      return latest;
+    };
+    const write: Promise<void> = proxy.setWithAck(name, value).then(
+      () => { settled(); },
+      (e) => {
+        const latest = settled();
+        if (proxy !== this._proxy) return; // that connection is gone; a new one replays the cache
+        if (isChannelFailure(e)) {
+          this._controlLost(proxy);
+          return;
+        }
+        const err = normaliseError(e);
+        if (latest) this._inputFailures.set(name, err);
+        this._setError(err);
+      },
+    );
+    this._inputWrites.set(name, write);
   }
 
   private _resolveMode(): void {
@@ -474,17 +717,35 @@ export class AmiVoice extends HTMLElement {
     const url = validateRemoteCoreUrl(this._remoteUrl || getRemoteCoreUrl());
     const ws = new WebSocket(url);
     this._ws = ws;
-    const transport = new WebSocketClientTransport(ws);
+    const inner: ClientTransport = new WebSocketClientTransport(ws);
+    // The Shell must hear the control channel close as well (SPEC §10.4): the
+    // proxy only rejects the calls that were pending. Tapped on the transport's
+    // own close report, after the proxy has handled it.
+    const transport: ClientTransport = {
+      send: (message) => inner.send(message),
+      onMessage: (handler) => inner.onMessage(handler),
+      onClose: (handler) => inner.onClose?.(() => {
+        handler();
+        this._controlLost(proxy);
+      }),
+      dispose: () => inner.dispose?.(),
+    };
     const proxy = createRemoteCoreProxy(AmiVoiceCore.wcBindable, transport);
     this._proxy = proxy;
     if (doBind) {
       this._unbind = bind(proxy, (name, value) => {
+        if (name === "error") {
+          // The Core has no error; one the Shell raised stands (the initial
+          // `sync` snapshot is not a "cleared" — SPEC §17).
+          if (value == null && this._shellError) return;
+          this._shellError = false;
+        }
         this._values[name] = value;
         this._emit(name, value);
       });
     }
     for (const [name, value] of Object.entries(this._inputCache)) {
-      void proxy.setWithAck(name, value).catch((e) => this._setError(normaliseError(e)));
+      this._sendInput(proxy, name, value);
     }
   }
 
@@ -501,9 +762,25 @@ export class AmiVoice extends HTMLElement {
   private _connectDirect(): void {
     this._connectControlProxy(/* doBind */ false);
     if (this._core) return;
-    const provider = new DirectBrowserProvider(
-      () => this._proxy!.invoke("start") as Promise<DirectSessionInfo>,
-    );
+    const provider = new DirectBrowserProvider(async () => {
+      // Read at call time: a lost control channel is replaced by the next start().
+      const proxy = this._proxy;
+      if (!proxy) throw new AmiVoiceError("", "the control channel is not connected", "channel-lost");
+      this._minting = true;
+      try {
+        return await proxy.invoke("start") as DirectSessionInfo;
+      } catch (e) {
+        if (!isChannelFailure(e)) throw e;
+        // The channel failed the mint: drop it so the next start() connects
+        // anew. The in-page Core publishes this failure (SPEC §10.4).
+        if (proxy === this._proxy) this._dropControl();
+        throw new AmiVoiceError(
+          "", "the control channel closed before the server approved the session", "channel-lost",
+        );
+      } finally {
+        this._minting = false;
+      }
+    });
     // Target injection (`this`): the in-page Core fires `ami-voice:*` from the element.
     this._core = new AmiVoiceCore(provider, this);
     this._applyCachedInputs(this._core);
@@ -528,7 +805,7 @@ export class AmiVoice extends HTMLElement {
    */
   private _applyCachedInputs(core: AmiVoiceCore): void {
     for (const [name, value] of Object.entries(this._inputCache)) {
-      (core as unknown as Record<string, unknown>)[name] = value;
+      this._applyInput(core, name, value);
     }
   }
 
@@ -571,7 +848,22 @@ export class AmiVoice extends HTMLElement {
     // (docs/adr/0003). Default the audio URL to the control URL; deployments may
     // point it elsewhere. A failure here propagates to `start()`'s catch, which
     // rolls the just-opened upstream session back rather than leaving it stranded.
-    this._audioWs = openAudioChannel(this._remoteUrl || getRemoteCoreUrl(), sessionId);
+    const ws = openAudioChannel(this._remoteUrl || getRemoteCoreUrl(), sessionId);
+    this._audioWs = ws;
+    // The audio channel can fail on its own (SPEC §10): refused by the server,
+    // or closed under the session. The element never looked: the mic kept
+    // producing frames that were dropped, with `recognizing` true and no
+    // error. `_closeAudio()` forgets the socket before closing it, so the
+    // Shell's own close is not taken for a failure.
+    const lost = (): void => {
+      if (ws !== this._audioWs) return;
+      this._dataPlaneFailed(
+        new AmiVoiceError("", "the audio channel closed while the session was live", "channel-lost"),
+        /* deferToCore */ true,
+      );
+    };
+    listen(ws, "close", lost);
+    listen(ws, "error", lost);
     await this._startMic((bytes) => this._sendAudioRemote(bytes));
   }
 
@@ -593,14 +885,39 @@ export class AmiVoice extends HTMLElement {
     await this._mic.start({
       onFrame,
       onLevel: (level) => { this._level = level; if (this._levelGate()) this._emit("level", level); },
-      onError: (err) => this._setError(normaliseError(err)),
+      // The capture failed after it started (a frame that cannot be encoded,
+      // the track ended, the context stopped): one error, and the session ends
+      // — it used to stay `recognizing` with a silent mic (SPEC §13).
+      onError: (err) => this._dataPlaneFailed(err, /* deferToCore */ false),
     });
   }
 
   private _closeAudio(): void {
-    if (this._audioWs) {
-      try { this._audioWs.close(); } catch { /* ignore */ }
-      this._audioWs = null;
+    const ws = this._audioWs;
+    if (ws) {
+      this._audioWs = null; // before the close: `lost` must not take it for a failure
+      try { ws.close(); } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * Let go of the control connection: unbind, dispose the proxy, close the
+   * socket. Everything tied to the server Core it reached goes with it — the
+   * calls in flight, the input writes and their refusals (a new connection
+   * replays the input cache to a fresh Core).
+   */
+  private _dropControl(): void {
+    this._inFlight.clear();
+    this._inputWrites.clear();
+    this._inputFailures.clear();
+    this._unbind?.();
+    this._unbind = null;
+    const proxy = this._proxy;
+    this._proxy = null;
+    try { proxy?.dispose(); } catch { /* already gone */ }
+    if (this._ws) {
+      try { this._ws.close(); } catch { /* ignore */ }
+      this._ws = null;
     }
   }
 
@@ -608,18 +925,10 @@ export class AmiVoice extends HTMLElement {
     this.removeEventListener("ami-voice:recognizing-changed", this._onRecognizingChanged);
     this.removeEventListener("ami-voice:error", this._onError);
     this._stopDataPlane();
+    this._mic = null;
     // The calls in flight belong to the Core being disposed; a re-connected
     // element's start() must not wait on them (its Core is fresh and idle).
-    this._inFlight.clear();
-    this._mic = null;
-    this._unbind?.();
-    this._unbind = null;
-    this._proxy?.dispose();
-    this._proxy = null;
-    if (this._ws) {
-      try { this._ws.close(); } catch { /* ignore */ }
-      this._ws = null;
-    }
+    this._dropControl();
     this._core?.abort();
     this._core = null;
   }

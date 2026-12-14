@@ -46,7 +46,7 @@ export { toSpeakerSegment, speakerLabelOf } from "./speakerView.js";
 // meaning server-side. Server consumers bind against the Core
 // (`AmiVoiceCoreValues`).
 export type {
-  IAmiVoiceProvider, IRealtimeSession, RealtimeSessionHandlers,
+  IAmiVoiceProvider, IRealtimeSession, RealtimeSessionHandlers, RecognizeFileContext,
   RecognitionOptions, RecognitionSegment, RecognitionToken, InterimResult, SpeakerSegment,
   AmiVoiceCodec, AmiVoiceEngine, AmiVoiceTransport,
   // Direct-mode (docs/adr/0006) provider API types: `AmiVoiceProvider`

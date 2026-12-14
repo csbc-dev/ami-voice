@@ -12,6 +12,7 @@ import { toSpeakerSegment } from "../speakerView.js";
 import { normalizeSegment } from "../protocol/wnnProtocol.js";
 import { toWellFormed } from "../wellFormed.js";
 import { DEFAULT_CODEC } from "../audio/pcmEncoder.js";
+import { checkToken, checkText, checkFlag, checkInterval } from "../inputValidation.js";
 
 /** Default `engine` (`grammar_file_names`) — what a `null` / `undefined` / `""` write restores (SPEC §7.2). */
 const DEFAULT_ENGINE: AmiVoiceEngine = "-a-general";
@@ -143,7 +144,32 @@ export class AmiVoiceCore extends EventTarget {
   private readonly _transport: AmiVoiceTransport;
   /** Per-session mint options (direct mode); the server helper supplies the peer `ipa`. */
   private readonly _mintOptions?: () => DirectMintOptions;
+  /**
+   * Relay: resolves once the session's audio channel has delivered everything
+   * it will (it closed), or the helper gave up waiting. `stop()` awaits it
+   * before the `e` flush — see `stop()` (SPEC §18). Never rejects.
+   */
+  private readonly _audioDrained?: () => Promise<void>;
   private _session: IRealtimeSession | null = null;
+  /**
+   * True while `start()` awaits its handshake (or its mint). `stop()` cancels
+   * a handshake in progress; `_loading` alone cannot tell it from a file job,
+   * which `stop()` must leave alone (SPEC §19).
+   */
+  private _starting = false;
+  /**
+   * The file job in flight (`recognizeFile`), or `null`. `abort()` / `reset()`
+   * cancel it through this controller, so its HTTP request and its polling
+   * stop instead of running on with `loading` true (SPEC §19).
+   */
+  private _fileJob: AbortController | null = null;
+  /**
+   * The graceful stop in flight, with the generation of the session it ends.
+   * A second `stop()` of the same session joins it: the audio channel's close
+   * and the `stop` command it comes with both end the session (SPEC §10), and
+   * the session is flushed once.
+   */
+  private _stopping: { generation: number; done: Promise<void> } | null = null;
   /**
    * Bumped by every teardown (`abort`/`reset`/`_teardownSession`). `start()`
    * captures it before `await openRealtimeSession` and re-checks it after: if a
@@ -201,6 +227,7 @@ export class AmiVoiceCore extends EventTarget {
       mintSessionId?: () => string;
       transport?: AmiVoiceTransport;
       mintOptions?: () => DirectMintOptions;
+      audioDrained?: () => Promise<void>;
     },
   ) {
     super();
@@ -209,6 +236,7 @@ export class AmiVoiceCore extends EventTarget {
     this._mintSessionId = options?.mintSessionId;
     this._transport = options?.transport ?? "relay";
     this._mintOptions = options?.mintOptions;
+    this._audioDrained = options?.audioDrained;
   }
 
   private _emit(prop: string, value: unknown): void {
@@ -224,22 +252,31 @@ export class AmiVoiceCore extends EventTarget {
   // the reset, `engine`/`codec` would be stored as-is and `buildStartCommand`
   // would emit `s null null …` / `s LSB16K undefined …`. `engine` / `codec`
   // also reset on `""` (see `orDefault`); the other inputs store it as given.
+  //
+  // Every other value is CHECKED before it is stored (SPEC §7.2,
+  // `inputValidation.ts`): its type, and the characters the `s` command cannot
+  // carry. The inputs are client-writable, and a value such as
+  // `profileId = 'x" segmenterProperties="useDiarizer=1'` or
+  // `engine = "-a-general noInputTimeout=1"` used to add parameters of its own
+  // to `s`; `noLog = "false"` (a string) selected the no-log endpoint. A setter
+  // throws an `AmiVoiceError` (`invalid-param`) and keeps the previous value;
+  // over the control channel that is the `setWithAck` rejection.
   get engine(): AmiVoiceEngine { return this._engine; }
-  set engine(v: AmiVoiceEngine | null | undefined) { this._engine = orDefault(v, DEFAULT_ENGINE); }
+  set engine(v: AmiVoiceEngine | null | undefined) { this._engine = checkToken("engine", orDefault(v, DEFAULT_ENGINE)); }
   get codec(): AmiVoiceCodec { return this._codec; }
-  set codec(v: AmiVoiceCodec | null | undefined) { this._codec = orDefault(v, DEFAULT_CODEC); }
+  set codec(v: AmiVoiceCodec | null | undefined) { this._codec = checkToken("codec", orDefault(v, DEFAULT_CODEC)); }
   get profileId(): string { return this._profileId; }
-  set profileId(v: string | null | undefined) { this._profileId = v ?? ""; }
+  set profileId(v: string | null | undefined) { this._profileId = v == null ? "" : checkText("profileId", v); }
   get profileWords(): string { return this._profileWords; }
-  set profileWords(v: string | null | undefined) { this._profileWords = v ?? ""; }
+  set profileWords(v: string | null | undefined) { this._profileWords = v == null ? "" : checkText("profileWords", v); }
   get keepFillerToken(): boolean { return this._keepFillerToken; }
-  set keepFillerToken(v: boolean | null | undefined) { this._keepFillerToken = v ?? false; }
+  set keepFillerToken(v: boolean | null | undefined) { this._keepFillerToken = v == null ? false : checkFlag("keepFillerToken", v); }
   get resultUpdatedInterval(): number { return this._resultUpdatedInterval; }
-  set resultUpdatedInterval(v: number | null | undefined) { this._resultUpdatedInterval = v ?? 0; }
+  set resultUpdatedInterval(v: number | null | undefined) { this._resultUpdatedInterval = v == null ? 0 : checkInterval("resultUpdatedInterval", v); }
   get segmenterProperties(): string { return this._segmenterProperties; }
-  set segmenterProperties(v: string | null | undefined) { this._segmenterProperties = v ?? ""; }
+  set segmenterProperties(v: string | null | undefined) { this._segmenterProperties = v == null ? "" : checkText("segmenterProperties", v); }
   get noLog(): boolean { return this._noLog; }
-  set noLog(v: boolean | null | undefined) { this._noLog = v ?? false; }
+  set noLog(v: boolean | null | undefined) { this._noLog = v == null ? false : checkFlag("noLog", v); }
 
   // ── outputs (read-only) ──────────────────────────────────────────────────────
   get recognizing(): boolean { return this._recognizing; }
@@ -404,6 +441,11 @@ export class AmiVoiceCore extends EventTarget {
     // this teardown is released rather than resurrected (abort/disconnect race).
     this._sessionGeneration++;
     this._session = null;
+    // The hypothesis in progress belongs to the session that just ended —
+    // stopped, aborted, dropped or failed. Left in place it stayed visible
+    // after `abort()` and an upstream drop, and through the next `start()`
+    // until that session's first result (SPEC §10, §10.1).
+    this._setInterim("");
     this._setRecognizing(false);
     this._setConnected(false);
   }
@@ -441,6 +483,7 @@ export class AmiVoiceCore extends EventTarget {
     if (this._recognizing || this._loading) return null;
     this._setError(null);
     this._setLoading(true);
+    this._starting = true;
     // Capture the teardown generation BEFORE the handshake await. `abort()` /
     // `reset()` (e.g. a disconnectedCallback racing start()) bump it via
     // `_teardownSession()`; if it changed by the time the session resolves, the
@@ -474,11 +517,25 @@ export class AmiVoiceCore extends EventTarget {
       this._teardownSession();
       return null;
     } finally {
+      this._starting = false;
       this._setLoading(false);
     }
   }
 
-  /** Graceful stop: flush remaining audio, await the trailing final result. */
+  /**
+   * Graceful stop: flush remaining audio, await the trailing final result.
+   *
+   * It ends a realtime session, or cancels a `start()` handshake in progress.
+   * It does NOT touch a file job (`recognizeFile`): a stray `stop()` — a UI
+   * toggle, the end of a recording — used to drop a job's result without an
+   * error. `abort()` / `reset()` are what cancel a file job (SPEC §19).
+   *
+   * Relay: the audio travels on its own socket, with no ordering against the
+   * control channel this command arrives on. Sending `e` at once let audio
+   * that was already on its way arrive AFTER `e` (measured: 14 of 20 frames of
+   * 32 KiB). So the flush first waits until the session's audio channel has
+   * delivered everything (`audioDrained`, bounded by the helper — SPEC §18).
+   */
   async stop(): Promise<void> {
     const session = this._session;
     if (!session) {
@@ -489,7 +546,7 @@ export class AmiVoiceCore extends EventTarget {
       // resolving start() takes its generation-mismatch branch and aborts the
       // just-opened session instead of resurrecting it as `recognizing=true` with
       // an orphaned upstream socket (mirrors abort()/reset() mid-handshake).
-      if (this._loading) this._teardownSession();
+      if (this._starting) this._teardownSession();
       return;
     }
     // The graceful drain can take until the `e` ack (or the ~5 s fallback, SPEC
@@ -497,7 +554,24 @@ export class AmiVoiceCore extends EventTarget {
     // own close — and a newer `start()` begins, this stop's settle must not tear
     // the NEWER session down nor publish an error against it.
     const generation = this._sessionGeneration;
+    if (this._stopping?.generation === generation) return this._stopping.done;
+    const done = this._flush(session, generation);
+    this._stopping = { generation, done };
     try {
+      await done;
+    } finally {
+      if (this._stopping?.done === done) this._stopping = null;
+    }
+  }
+
+  /** The graceful stop of one session (see `stop()`). Never rejects. */
+  private async _flush(session: IRealtimeSession, generation: number): Promise<void> {
+    try {
+      if (this._audioDrained) {
+        await this._audioDrained();
+        // Aborted, reset or closed while the audio drained: nothing to flush.
+        if (generation !== this._sessionGeneration) return;
+      }
       await session.stop();
     } catch (err) {
       if (generation === this._sessionGeneration) this._setError(err);
@@ -519,6 +593,12 @@ export class AmiVoiceCore extends EventTarget {
    * catches it and logs it (SPEC §18).
    */
   abort(): void {
+    // A file job in flight is cancelled as well: its request and its polling
+    // stop (the provider's `signal`), `recognizeFile` resolves `[]` without an
+    // error, and `loading` clears as soon as the provider settles (SPEC §19).
+    const job = this._fileJob;
+    this._fileJob = null;
+    job?.abort();
     try {
       this._session?.abort();
     } finally {
@@ -544,10 +624,32 @@ export class AmiVoiceCore extends EventTarget {
     }
   }
 
-  /** Case-B1 file recognition. Appends results to `segments` / `transcript`. */
+  /**
+   * Case-B1 file recognition. Appends results to `segments` / `transcript`.
+   *
+   * One thing at a time (SPEC §19): the Core has one result history and one
+   * `loading`. While a realtime session is live (or starting), or another file
+   * job runs, the call is REFUSED — `error` (`cancelled`) is published and it
+   * resolves `[]` — instead of running alongside. Run alongside, a recording's
+   * `stop()` dropped the job's result without an error (they shared the
+   * generation counter), a job that completed during a recording cleared its
+   * `interim` and landed in the middle of its transcript, and the first of two
+   * jobs to finish cleared `loading` for both.
+   *
+   * `abort()` / `reset()` cancel the job: the provider's request is aborted
+   * (`context.signal`) and this resolves `[]` with no error. `stop()` does not.
+   */
   async recognizeFile(audio: Blob | Uint8Array): Promise<RecognitionSegment[]> {
+    if (this._recognizing || this._loading) {
+      this._setError(new AmiVoiceError(
+        "c", "recognizeFile() refused: a recognition session or another file job is active",
+      ));
+      return [];
+    }
     this._setError(null);
     this._setLoading(true);
+    const job = new AbortController();
+    this._fileJob = job;
     // Capture the teardown generation BEFORE the (possibly long: async-job poll)
     // await, mirroring start()'s handshake guard. If `reset()` / `abort()` runs
     // while the provider call is in flight it bumps the generation and clears the
@@ -555,7 +657,7 @@ export class AmiVoiceCore extends EventTarget {
     // re-append the just-fetched segments onto the state the consumer reset away.
     const generation = this._sessionGeneration;
     try {
-      const segments = await this._provider.recognizeFile(audio, this._currentOptions());
+      const segments = await this._provider.recognizeFile(audio, this._currentOptions(), { signal: job.signal });
       // A teardown intervened during the await; the consumer asked for a clean
       // slate — drop the stale file results rather than repopulate the cleared
       // transcript/segments/speakers/confidence.
@@ -564,11 +666,31 @@ export class AmiVoiceCore extends EventTarget {
       // provider's raw objects.
       return segments.map((seg) => this._appendFinal(seg));
     } catch (err) {
+      // Cancelled by `abort()` / `reset()`: the rejection is the aborted
+      // request's own, not a failure to publish (and not onto a cleared `error`).
+      if (generation !== this._sessionGeneration) return [];
       this._setError(err);
       return [];
     } finally {
+      if (this._fileJob === job) this._fileJob = null;
       this._setLoading(false);
     }
+  }
+
+  /**
+   * The session's audio source has ended — relay: its audio channel closed
+   * (SPEC §10). Not a wcBindable command, like `feedAudio`.
+   *
+   * No more audio will arrive, so the session is flushed and ended as by
+   * `stop()`: the trailing final result is kept. With a `reason` (the channel
+   * did not close cleanly) that reason is published to `error` first. A no-op
+   * without a live session, so the close that follows `stop()` / `abort()` —
+   * or one that arrives after the session ended — does nothing. Never throws.
+   */
+  endAudio(reason?: unknown): void {
+    if (!this._session) return;
+    if (reason != null) this._setError(reason);
+    void this.stop();
   }
 
   /**

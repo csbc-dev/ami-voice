@@ -2,6 +2,7 @@ import type {
   RecognitionOptions, RecognitionSegment, RecognitionToken, InterimResult,
 } from "../types.js";
 import { toWellFormed } from "../wellFormed.js";
+import { checkRecognitionOptions } from "../inputValidation.js";
 
 /**
  * AmiVoice realtime ("Wnn") command/event protocol helpers.
@@ -28,8 +29,13 @@ function quoteIfNeeded(value: string): string {
  * `codec` is the `audio_format`, `engine` is the `grammar_file_names`. The
  * APPKEY is appended last as `authorization=…` and MUST come from the
  * server-side provider (never the browser — docs/adr/0002).
+ *
+ * Throws an `AmiVoiceError` (`invalid-param`) for a value the command cannot
+ * carry (`checkRecognitionOptions`, SPEC §7.2): there is no escape for a double
+ * quote, so such a value would add parameters of its own.
  */
 export function buildStartCommand(options: RecognitionOptions, appKey: string): string {
+  checkRecognitionOptions(options);
   const parts: string[] = ["s", options.codec, options.engine];
 
   const push = (key: string, value: string): void => {
@@ -55,7 +61,12 @@ export type WnnEvent =
   | { type: "E"; ms: number }
   | { type: "C" }
   | { type: "U"; result: InterimResult }
-  | { type: "A"; result: RecognitionSegment }
+  /**
+   * `code` / `message` are present only on a FAILED utterance: AmiVoice sets
+   * the result `code` (and `message`) and leaves `text` empty. `result` is then
+   * an empty segment and must not be appended (SPEC §8).
+   */
+  | { type: "A"; result: RecognitionSegment; code?: string; message?: string }
   | { type: "G"; payload: string }
   | { type: "ack"; command: "s" | "p" | "e"; ok: boolean; message?: string }
   | { type: "unknown"; raw: string };
@@ -82,6 +93,8 @@ interface RawPayload {
   text?: unknown;
   utteranceid?: unknown;
   results?: unknown;
+  code?: unknown;
+  message?: unknown;
 }
 
 function num(v: unknown): number {
@@ -193,7 +206,17 @@ export function parseEvent(raw: string): WnnEvent {
     case "E": return { type: "E", ms: num(Number(rest)) };
     case "C": return { type: "C" };
     case "U": return { type: "U", result: toInterim(safeJson(rest)) };
-    case "A": return { type: "A", result: toSegment(safeJson(rest)) };
+    case "A": {
+      const payload = safeJson(rest);
+      const event: Extract<WnnEvent, { type: "A" }> = { type: "A", result: toSegment(payload) };
+      // AmiVoice: success is `code == ""`, failure `code != ""` with an empty
+      // `text` (A event packet reference). The code is a single character.
+      if (typeof payload.code === "string" && payload.code !== "") {
+        event.code = payload.code;
+        event.message = str(payload.message);
+      }
+      return event;
+    }
     case "G": return { type: "G", payload: rest };
     case "s":
     case "p":

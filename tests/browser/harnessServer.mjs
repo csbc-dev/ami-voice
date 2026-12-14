@@ -9,6 +9,9 @@
 //       `/direct`  → DIRECT control (mint only; audio bypasses the server — ADR 0006).
 //   - An in-process FAKE AmiVoice WSS (no APPKEY needed). In direct mode the
 //     BROWSER connects to it directly with a server-minted one-time token.
+//   - `GET /__fake/drop?target=relay-control|relay-audio|direct-control` cuts the
+//     newest such socket from the server side, with no closing handshake — what
+//     a failing network looks like to the browser (SPEC §10, §10.4).
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -65,6 +68,9 @@ function resolveStatic(urlPath) {
 // spec can tell WHICH session the mic feeds and whether a closed session's
 // socket really closed (an orphaned one would stay `open`).
 const upstreamConnections = [];
+
+// The newest browser-facing socket of each kind, for `GET /__fake/drop`.
+const latestSockets = new Map([["relay-control", null], ["relay-audio", null], ["direct-control", null]]);
 
 function startFakeAmiVoice() {
   const wss = new WebSocketServer({ port: 0 });
@@ -147,6 +153,14 @@ async function main() {
       res.writeHead(200, { "content-type": MIME[".json"] }).end(JSON.stringify(upstreamConnections));
       return;
     }
+    if (urlPath === "/__fake/drop") {
+      const target = new URL(req.url ?? "/", "http://localhost").searchParams.get("target");
+      const sock = latestSockets.get(target) ?? null;
+      const dropped = sock !== null && sock.readyState === sock.OPEN;
+      if (dropped) sock.terminate(); // no close frame: the peer sees an abnormal close (1006)
+      res.writeHead(200, { "content-type": MIME[".json"] }).end(JSON.stringify({ dropped }));
+      return;
+    }
     const file = resolveStatic(urlPath);
     if (!file) {
       res.writeHead(404).end("not found");
@@ -176,9 +190,11 @@ async function main() {
   const relaySessions = new Map();
   relayWss.on("connection", (sock) => {
     if (sock.protocol) {
+      latestSockets.set("relay-audio", sock);
       relay.handleAudioConnection(sock, sock.protocol);
       return;
     }
+    latestSockets.set("relay-control", sock);
     const session = relay.handleControlConnection(new WebSocketServerTransport(sock));
     relaySessions.set(sock, session);
     sock.on("close", () => { session.dispose(); relaySessions.delete(sock); });
@@ -186,6 +202,7 @@ async function main() {
 
   const directSessions = new Map();
   directWss.on("connection", (sock, req) => {
+    latestSockets.set("direct-control", sock);
     const session = direct.handleControlConnection(
       new WebSocketServerTransport(sock),
       { peerAddress: req.socket.remoteAddress ?? undefined },

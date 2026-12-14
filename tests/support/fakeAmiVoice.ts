@@ -15,6 +15,16 @@ export interface FakeAmiVoiceOptions {
   finalText?: string;
   /** When set, the start command is rejected: `s <reason>`. */
   rejectStart?: string;
+  /** Delay (ms) before `e` is answered — a flush that takes a moment, like the real one. */
+  endAckDelayMs?: number;
+  /**
+   * Script the upstream: called for every text command (`s …`, `e`) before
+   * the default handling; return `true` to replace it. Use `conn.send` /
+   * `conn.close` to answer — an error response, a failed `A`, a time limit.
+   */
+  onCommand?(conn: FakeAmiVoiceConnection, text: string): boolean | void;
+  /** Called for every binary audio frame, after it was counted. */
+  onAudio?(conn: FakeAmiVoiceConnection): void;
 }
 
 /** One upstream connection the fake accepted, in arrival order. */
@@ -23,8 +33,14 @@ export interface FakeAmiVoiceConnection {
   open: boolean;
   /** Binary `p` audio frames received. */
   audioFrames: number;
+  /** Of those, the frames that arrived AFTER the `e` command (SPEC §18: there must be none). */
+  audioFramesAfterEnd: number;
   /** The `s` command this connection received, once it did. */
   startCommand?: string;
+  /** Send a text frame to the client (an event or a response). */
+  send(text: string): void;
+  /** Close this connection from the AmiVoice side. */
+  close(): void;
 }
 
 export interface FakeAmiVoiceHandle {
@@ -45,13 +61,23 @@ export function startFakeAmiVoice(opts: FakeAmiVoiceOptions = {}): Promise<FakeA
   const wss = new WebSocketServer({ port: 0 });
 
   wss.on("connection", (sock: WsSocket) => {
-    const conn: FakeAmiVoiceConnection = { open: true, audioFrames: 0 };
+    const conn: FakeAmiVoiceConnection = {
+      open: true,
+      audioFrames: 0,
+      audioFramesAfterEnd: 0,
+      send: (text) => { if (conn.open) sock.send(text); },
+      close: () => sock.close(),
+    };
     conns.push(conn);
     sock.on("close", () => { conn.open = false; });
     let sawAudio = false;
+    let sawEnd = false;
     sock.on("message", (data: Buffer, isBinary: boolean) => {
       if (isBinary) {
         conn.audioFrames++;
+        if (sawEnd) conn.audioFramesAfterEnd++;
+        opts.onAudio?.(conn);
+        if (opts.onCommand) return; // a scripted upstream sends its own events
         // 'p' audio frame (first byte 0x70). Emit one interim on the first frame.
         if (!sawAudio) {
           sawAudio = true;
@@ -60,15 +86,23 @@ export function startFakeAmiVoice(opts: FakeAmiVoiceOptions = {}): Promise<FakeA
         return;
       }
       const text = data.toString();
+      if (text[0] === "s") conn.startCommand = text;
+      if (text[0] === "e") sawEnd = true;
+      if (opts.onCommand?.(conn, text) === true) return;
       switch (text[0]) {
         case "s":
-          conn.startCommand = text;
           sock.send(opts.rejectStart ? `s ${opts.rejectStart}` : "s");
           break;
-        case "e":
-          sock.send(`A ${JSON.stringify({ text: finalText, results: [{ text: finalText, confidence: 0.95, tokens: [] }] })}`);
-          sock.send("e");
+        case "e": {
+          const answer = (): void => {
+            if (!conn.open) return;
+            sock.send(`A ${JSON.stringify({ text: finalText, results: [{ text: finalText, confidence: 0.95, tokens: [] }] })}`);
+            sock.send("e");
+          };
+          if (opts.endAckDelayMs) setTimeout(answer, opts.endAckDelayMs);
+          else answer();
           break;
+        }
         // 'p' as text is never sent by the provider; ignore anything else.
       }
     });

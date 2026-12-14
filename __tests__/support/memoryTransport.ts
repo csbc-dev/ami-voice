@@ -11,36 +11,52 @@ import type { RealtimeSocket } from "../../src/protocol/realtimeSession";
  * the WebSocket transports do — and delivered asynchronously in FIFO order (the
  * ordered-channel guarantee the control channel relies on). `wire` records every
  * serialized frame so a test can assert on what actually crossed (e.g. that no
- * APPKEY did).
+ * APPKEY did). `close()` ends the connection as a dropped socket does: nothing
+ * is delivered afterwards and both ends are told (their `onClose` handlers).
  */
 export interface MemoryTransportPair {
   server: ServerTransport;
   client: ClientTransport;
   /** Serialized frames in send order: `S:` server→client, `C:` client→server. */
   wire: string[];
+  /** Drop the connection: both ends' `onClose` handlers run, once. */
+  close(): void;
 }
 
 export function memoryTransportPair(): MemoryTransportPair {
   let toServer: ((m: ClientMessage) => void) | null = null;
   let toClient: ((m: ServerMessage) => void) | null = null;
+  let open = true;
+  const serverClosed: Array<() => void> = [];
+  const clientClosed: Array<() => void> = [];
   const wire: string[] = [];
   const server: ServerTransport = {
     send: (m) => {
+      if (!open) return;
       const frame = JSON.stringify(m);
       wire.push(`S:${frame}`);
-      queueMicrotask(() => toClient?.(JSON.parse(frame) as ServerMessage));
+      queueMicrotask(() => { if (open) toClient?.(JSON.parse(frame) as ServerMessage); });
     },
     onMessage: (h) => { toServer = h; },
+    onClose: (h) => { serverClosed.push(h); },
   };
   const client: ClientTransport = {
     send: (m) => {
+      if (!open) return;
       const frame = JSON.stringify(m);
       wire.push(`C:${frame}`);
-      queueMicrotask(() => toServer?.(JSON.parse(frame) as ClientMessage));
+      queueMicrotask(() => { if (open) toServer?.(JSON.parse(frame) as ClientMessage); });
     },
     onMessage: (h) => { toClient = h; },
+    onClose: (h) => { clientClosed.push(h); },
   };
-  return { server, client, wire };
+  const close = (): void => {
+    if (!open) return;
+    open = false;
+    for (const h of serverClosed.splice(0)) h();
+    for (const h of clientClosed.splice(0)) h();
+  };
+  return { server, client, wire, close };
 }
 
 /**

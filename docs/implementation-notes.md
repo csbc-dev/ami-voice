@@ -57,6 +57,8 @@ Each open question is stated as: **Context → Options → Lean (current recomme
 
 **Resolved (Phase 3).** Implemented as the lean (a). `runRealtimeSession` tracks an `intentionalClose` flag set by `stop()`/`abort()`/the lost-`e`-ack fallback; an upstream close with that flag unset is a mid-session drop → `handlers.onError(AmiVoiceError "<" → "upstream")` + `onClose`, so the Core publishes `error` and sets `connected = false`/`recognizing = false` while the teardown preserves `transcript`/`segments`/`confidence`. A consumer resumes by calling `start()` again. Written into SPEC §10.1; tested in `__tests__/realtimeSession.test.ts`.
 
+**Extended (2026-12).** The same explicit-restart policy now covers the browser ↔ server channels and AmiVoice's error responses: the audio channel's close ends the session (SPEC §10), the element notices a lost control channel and reconnects only at the next `start()` (§10.4), and an error response after the start — how AmiVoice reports its 60 s / 600 s / 24 h limits — ends the session once (§10.3). Still no automatic reconnection (§22).
+
 ### Q4 — Graceful `stop()`: how long to wait for the trailing final result
 
 **Context.** SPEC §18: `stop()` sends `e` and awaits the trailing `A`. A final result may be slow or never arrive.
@@ -66,6 +68,8 @@ Each open question is stated as: **Context → Options → Lean (current recomme
 **Lean.** Wait for the `e` ack (AmiVoice signals end-of-processing) with a bounded fallback timeout (default ~5 s, configurable). On timeout, settle and keep accumulated state; do not error.
 
 **Resolved (D1).** Per the AmiVoice docs, after sending `e` the client should **keep processing incoming events until the `e` response arrives** — the `e` ack is the end-of-results signal (a final `A` typically arrives just before it; the ordering is not otherwise guaranteed). So `stop()` keeps consuming `A`/`U`, then settles on the `e` ack, with a bounded fallback timeout (~5 s, configurable) if the ack is lost. On timeout, settle and keep accumulated state; never error.
+
+**Extended (2026-12).** Relay: `e` is sent only after the session's audio socket has closed, so that audio sent before the stop is not overtaken by it; the wait is bounded by `audioDrainTimeoutMs` (1 s). The audio channel's close and the `stop` command share one flush (SPEC §18).
 
 ### Q5 — `level` emission cadence
 
@@ -97,6 +101,8 @@ Each open question is stated as: **Context → Options → Lean (current recomme
 
 **Resolved (D2).** AmiVoice's result `code` is a single character (empty string = success): `-` illegal service authorization (auth fail), `+` unsupported audio format, `%` audio too large, `$` client-audio timeout, `o` rejected — confidence below threshold, `b` rejected — server busy, `x` rejected — grammar not loaded, `c` rejected — cancelled, `?` rejected — fatal server error, `!`/`>`/`<`/`#` recognizer connect/send/receive/parse failures, `^` invalid parameter. Client errors (resolve, don't retry): `>`, `o`, `+`, `-`, `%`. Define `AmiVoiceErrorCode` mapping these (auth / format / too-large / busy / no-grammar / cancelled / below-threshold / upstream / invalid-param), preserve the raw `message`, and flag the client-error subset as non-retryable. *Wire shape (since `@wc-bindable/remote` 0.10):* the Core publishes `error` as a plain JSON-safe `{ name, message, code?, resultCode?, retryable? }` (never an `Error` instance — 0.10 drops non-`JsonValue` property values), so the `code` reaches remote consumers too (SPEC §17).
 
+**Extended (2026-12).** `t` / `s` / `e` (a timeout in the recognition process) map to `timeout`. In a realtime session the code arrives on a failed `A` event, which is not appended as a segment (`o` is silent; SPEC §8). Two codes are also raised by the package itself: `timeout` for a time limit AmiVoice reports as a response text, and `channel-lost` for a browser ↔ server channel that closed under a live session (SPEC §17).
+
 ### Q8 — File mode: sync vs async selection and polling policy
 
 **Context.** SPEC §19 says the Core picks sync vs async by policy. AmiVoice recommends async v2 for long files; sync `recognize` for short audio.
@@ -106,6 +112,8 @@ Each open question is stated as: **Context → Options → Lean (current recomme
 **Lean.** Size threshold (sync under a few seconds / ~1 MB, async above), async = v2 with exponential-backoff polling (start ~1 s, cap ~5 s). Keep the threshold a provider option.
 
 **Blocker.** None; needs the HTTP transport (Q stub) first.
+
+**Note (2026-12).** Independent of the sync/async choice, SPEC §19 now fixes: a recording and a file job never run at once on one Core, `abort()` / `reset()` cancel a job through an `AbortSignal`, each request has its own time limit, and the overall deadline aborts the request in flight.
 
 ### Q9 — Codec policy & default; exposing MULAW/ALAW
 

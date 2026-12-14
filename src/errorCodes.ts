@@ -4,6 +4,13 @@
  * AmiVoice signals failures via a single-character result `code` (empty = OK).
  * This maps them to a closed union and flags the non-retryable client-error
  * subset. Pure — unit-testable.
+ *
+ * Two members of the union have no AmiVoice result code of their own: the
+ * package raises them itself (`AmiVoiceError`'s third argument).
+ *  - `timeout` also covers an AmiVoice time limit reported as a response
+ *    (`e timeout occurred`, `p session timeout occurred`, … — SPEC §10.3).
+ *  - `channel-lost`: a channel between the browser and the server (control or
+ *    audio) closed while a session was live (SPEC §10).
  */
 
 export type AmiVoiceErrorCode =
@@ -16,8 +23,10 @@ export type AmiVoiceErrorCode =
   | "no-grammar"         // x  rejected — grammar files not loaded
   | "cancelled"          // c  rejected — recognition cancelled
   | "fatal"              // ?  rejected — fatal error in recognizer server
+  | "timeout"            // t s e  rejected — a timeout in the recognition process; also a time limit AmiVoice reports as a response
   | "upstream"           // ! > < #  recognizer connect/send/receive/parse failure
   | "invalid-param"      // ^  invalid parameter
+  | "channel-lost"       //    (package) the control or audio channel closed under a live session
   | "unknown";
 
 const CODE_MAP: Record<string, AmiVoiceErrorCode> = {
@@ -30,6 +39,9 @@ const CODE_MAP: Record<string, AmiVoiceErrorCode> = {
   "x": "no-grammar",
   "c": "cancelled",
   "?": "fatal",
+  "t": "timeout",
+  "s": "timeout",
+  "e": "timeout",
   "!": "upstream",
   ">": "upstream",
   "<": "upstream",
@@ -43,6 +55,7 @@ const CLIENT_ERROR_CHARS = new Set([">", "o", "+", "-", "%"]);
 /** Every member of the closed `AmiVoiceErrorCode` union (for `getErrorCode`'s narrowing). */
 const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<AmiVoiceErrorCode>([
   ...Object.values(CODE_MAP),
+  "channel-lost",
   "unknown",
 ]);
 
@@ -65,8 +78,14 @@ export class AmiVoiceError extends Error {
   readonly resultCode: string;
   readonly retryable: boolean;
 
-  constructor(resultCode: string, message?: string) {
-    const code = mapResultCode(resultCode);
+  /**
+   * @param resultCode AmiVoice's result code, or `""` when AmiVoice sent none.
+   * @param message    Raw message; a default names the code.
+   * @param code       Normalized code to use instead of the one `resultCode`
+   *                   maps to — for failures the package itself reports
+   *                   (`channel-lost`, a time limit reported as a response).
+   */
+  constructor(resultCode: string, message?: string, code: AmiVoiceErrorCode = mapResultCode(resultCode)) {
     super(message ?? `AmiVoice error [${resultCode || "?"}]: ${code}`);
     this.name = "AmiVoiceError";
     this.code = code;
